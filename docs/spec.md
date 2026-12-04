@@ -1,0 +1,403 @@
+# 01 投研 RAG 知识库问答 — Spec 设计文档
+
+## 一、需求与目标
+
+### 1.1 为什么做
+- **业务价值**：个人投研需要快速检索年报/研报中的关键信息（财务数据、风险提示、行业分析）
+- **技术差异化**：用 rag-challenge-2 的冠军方案升级，不是课程作业水平
+
+### 1.2 做什么
+构建一个投研知识库问答系统：
+- **输入**：PDF 文档（年报/研报）+ 用户问题
+- **输出**：基于文档内容的精准回答，附带出处引用
+
+### 1.3 核心功能
+1. **文档解析**：解析 PDF，保留表格结构（年报中大量财务表格）
+2. **向量化**：将文档切分为 chunk，生成 embedding
+3. **检索**：根据用户问题检索相关 chunk
+4. **生成**：基于检索结果，LLM 生成回答
+5. **引用**：回答附带出处（文件名、页码、章节）
+
+## 二、架构设计
+
+### 2.1 整体架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      用户界面层                              │
+│  CLI / Streamlit 页面 / API                                 │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│                      应用编排层                              │
+│  LangChain LCEL / LangGraph                                 │
+│  - 文档加载 → 切分 → 向量化 → 存储 → 检索 → 生成           │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│                      核心组件层                              │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐   │
+│  │ Parser   │  │ Splitter │  │ Embedder │  │ VectorDB │   │
+│  │ Docling  │  │ 递归切分 │  │ Qwen     │  │ FAISS    │   │
+│  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐                 │
+│  │ Retriever│  │ Reranker │  │ Generator│                 │
+│  │ 混合检索 │  │ LLM      │  │ Qwen     │                 │
+│  └──────────┘  └──────────┘  └──────────┘                 │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 模块划分
+
+| 模块 | 职责 | 技术选型 |
+|---|---|---|
+| `router.py` | **查询路由**：识别问题类型，决定检索策略 | LLM 分类 + 规则引擎 |
+| `parser.py` | PDF 解析，保留表格结构 | Docling（冠军方案） |
+| `splitter.py` | 文档切分为 chunk | LangChain RecursiveCharacterTextSplitter |
+| `embedder.py` | 生成 embedding | Qwen text-embedding-v3 |
+| `vectordb.py` | 向量存储与检索 | FAISS（多知识库：年报/研报/新闻） |
+| `retriever.py` | 混合检索（BM25 + 向量） | LangChain EnsembleRetriever |
+| `reranker.py` | 重排序，提升检索质量 | LLM rerank（冠军方案） |
+| `generator.py` | 基于检索结果生成回答 | Qwen qwen-plus |
+| `pipeline.py` | 编排整个流程（含路由） | LangGraph（状态机） |
+
+### 2.3 路由策略
+
+```
+用户问题
+  ↓ [router.py]
+问题类型分类：
+  - 事实类（单公司、单指标）→ 直接检索单知识库
+  - 对比类（多公司对比）→ 拆分问题，分别检索，合并答案
+  - 推理类（因果分析）→ 多步检索，链式推理
+  - 跨文档类（年报+研报+新闻）→ 多知识库并行检索
+```
+
+**路由实现**：
+1. **LLM 分类**：用 Qwen 判断问题类型（事实/对比/推理/跨文档）
+2. **实体识别**：提取公司名、指标名、时间范围
+3. **策略选择**：根据问题类型选择检索策略和生成策略
+
+### 2.4 数据流（含路由）
+
+```
+用户问题
+  ↓ [router.py]
+问题类型分类 + 实体识别
+  ↓
+┌─────────────────────────────────────────────────────┐
+│ 路由策略选择                                         │
+├─────────────────────────────────────────────────────┤
+│ • 事实类 → 单知识库检索                              │
+│ • 对比类 → 拆分问题，多知识库并行检索                │
+│ • 推理类 → 多步检索，链式推理                        │
+│ • 跨文档类 → 多知识库并行检索 + 合并                 │
+└─────────────────────────────────────────────────────┘
+  ↓ [retriever.py]
+top-20 相关 chunks（混合检索：BM25 + 向量）
+  ↓ [reranker.py]
+top-5 高质量 chunks（LLM 重排序）
+  ↓ [generator.py]
+回答 + 引用出处
+```
+
+## 三、接口定义
+
+### 3.1 路由接口
+
+```python
+class QueryRouter:
+    """查询路由器：识别问题类型，决定检索策略"""
+    
+    def __init__(self, llm):
+        """
+        初始化路由器
+        
+        Args:
+            llm: LLM 实例（用于问题分类和实体识别）
+        """
+    
+    def classify(self, query: str) -> dict:
+        """
+        分类问题类型并提取实体
+        
+        Args:
+            query: 用户问题
+        
+        Returns:
+            dict: {
+                "type": "fact" | "comparison" | "reasoning" | "cross_doc",
+                "entities": {
+                    "companies": ["XX公司", "YY公司"],
+                    "metrics": ["营收", "毛利率"],
+                    "time_range": "2024年"
+                },
+                "strategy": "single" | "parallel" | "chain"
+            }
+        """
+    
+    def decompose(self, query: str, query_type: str) -> list[str]:
+        """
+        拆分复杂问题为子问题（对比类、推理类）
+        
+        Args:
+            query: 原始问题
+            query_type: 问题类型
+        
+        Returns:
+            list[str]: 子问题列表
+        """
+
+
+def route_query(query: str, router: QueryRouter) -> dict:
+    """
+    路由查询（便捷函数）
+    
+    Args:
+        query: 用户问题
+        router: 路由器实例
+    
+    Returns:
+        dict: 路由结果（包含问题类型、实体、策略）
+    """
+```
+
+### 3.2 文档处理接口
+
+```python
+def parse_pdf(pdf_path: str) -> Document:
+    """
+    解析 PDF，返回结构化文档对象
+    
+    Args:
+        pdf_path: PDF 文件路径
+    
+    Returns:
+        Document: 包含 page_content 和 metadata 的文档对象
+        - page_content: 提取的文本
+        - metadata: {
+            "source": "文件名",
+            "pages": [{"page": 1, "text": "...", "tables": [...]}]
+          }
+    """
+
+def split_document(doc: Document, chunk_size: int = 500, chunk_overlap: int = 50) -> list[Document]:
+    """
+    将文档切分为 chunks
+    
+    Args:
+        doc: 文档对象
+        chunk_size: 每个 chunk 的 token 数（默认 500）
+        chunk_overlap: chunk 之间的重叠 token 数（默认 50）
+    
+    Returns:
+        list[Document]: chunk 列表，每个 chunk 包含 page_content 和 metadata
+    """
+
+def embed_chunks(chunks: list[Document]) -> list[Document]:
+    """
+    为每个 chunk 生成 embedding
+    
+    Args:
+        chunks: chunk 列表
+    
+    Returns:
+        list[Document]: 每个 chunk 的 metadata 中增加 "embedding" 字段
+    """
+
+def build_vector_db(chunks: list[Document]) -> VectorDB:
+    """
+    构建向量数据库
+    
+    Args:
+        chunks: 带 embedding 的 chunk 列表
+    
+    Returns:
+        VectorDB: FAISS 向量库实例
+    """
+```
+
+### 3.2 检索与生成接口
+
+```python
+def retrieve(query: str, vector_db: VectorDB, top_k: int = 20) -> list[Document]:
+    """
+    检索相关 chunks（混合检索：BM25 + 向量）
+    
+    Args:
+        query: 用户问题
+        vector_db: 向量库
+        top_k: 返回 top-k 个 chunks
+    
+    Returns:
+        list[Document]: 相关 chunks 列表
+    """
+
+def rerank(query: str, chunks: list[Document], top_n: int = 5) -> list[Document]:
+    """
+    使用 LLM 重排序，提升检索质量
+    
+    Args:
+        query: 用户问题
+        chunks: 检索到的 chunks
+        top_n: 返回 top-n 个 chunks
+    
+    Returns:
+        list[Document]: 重排序后的 chunks
+    """
+
+def generate_answer(query: str, chunks: list[Document]) -> str:
+    """
+    基于检索结果生成回答
+    
+    Args:
+        query: 用户问题
+        chunks: 重排序后的 chunks
+    
+    Returns:
+        str: 回答文本，附带引用出处
+    """
+```
+
+### 3.3 Pipeline 接口
+
+```python
+class RAGPipeline:
+    def __init__(self, pdf_dir: str, vector_db_path: str):
+        """
+        初始化 RAG 流水线
+        
+        Args:
+            pdf_dir: PDF 文档目录
+            vector_db_path: 向量库存储路径
+        """
+    
+    def build_index(self):
+        """构建索引：解析所有 PDF → 切分 → 向量化 → 存储"""
+    
+    def query(self, question: str) -> dict:
+        """
+        查询接口
+        
+        Args:
+            question: 用户问题
+        
+        Returns:
+            dict: {
+                "answer": "回答文本",
+                "sources": [
+                    {"file": "文件名", "page": 1, "snippet": "相关片段"}
+                ]
+            }
+        """
+```
+
+## 四、技术选型理由
+
+### 4.1 文档解析：Docling
+- **为什么不用 PyPDF2**：PyPDF2 无法提取表格，年报中大量财务数据在表格里
+- **为什么选 Docling**：rag-challenge-2 冠军方案使用，保留表格结构，支持 OCR
+
+### 4.2 向量存储：FAISS
+- **为什么不用 Chroma**：FAISS 更快，本地运行无需额外服务
+- **为什么不用 Pinecone**：个人项目不需要云服务，FAISS 足够
+
+### 4.3 混合检索：BM25 + 向量
+- **为什么不只用向量检索**：向量检索对关键词匹配弱，BM25 补充
+- **为什么用 EnsembleRetriever**：LangChain 内置，开箱即用
+
+### 4.4 LLM Rerank
+- **为什么需要 rerank**：初始检索 top-20 噪声大，rerank 提升质量
+- **为什么用 LLM 而不是 cross-encoder**：复用现有 Qwen API，无需额外模型
+
+## 五、实现路线图
+
+### Phase 1：基础 RAG（2 天）
+- [ ] `parser.py`：PDF 解析（先用 PyPDF2，后续升级 Docling）
+- [ ] `splitter.py`：文档切分
+- [ ] `embedder.py`：embedding 生成
+- [ ] `vectordb.py`：FAISS 向量库
+- [ ] `pipeline.py`：基础流水线（无路由）
+- [ ] 测试：用 1 份年报测试端到端
+
+### Phase 2：查询路由（1 天）
+- [ ] `router.py`：问题分类（事实/对比/推理/跨文档）
+- [ ] 实体识别（公司名、指标、时间范围）
+- [ ] 问题拆分（对比类拆分为多个子问题）
+- [ ] 测试：路由准确率（30 条测试集）
+
+### Phase 3：检索优化（1 天）
+- [ ] `retriever.py`：混合检索（BM25 + 向量）
+- [ ] `reranker.py`：LLM rerank
+- [ ] 多知识库并行检索
+- [ ] 测试：对比基础检索 vs 混合检索的准确率
+
+### Phase 4：表格处理（1 天）
+- [ ] 升级 `parser.py` 为 Docling
+- [ ] 表格序列化为 LLM 友好格式
+- [ ] 测试：年报中的财务表格问答
+
+### Phase 5：UI 与部署（1 天）
+- [ ] Streamlit 页面
+- [ ] CLI 接口
+- [ ] 测试：完整功能测试
+
+## 六、测试策略
+
+### 6.1 单元测试
+- `test_parser.py`：PDF 解析是否正确提取文本和表格
+- `test_splitter.py`：切分是否符合 chunk_size 和 overlap
+- `test_embedder.py`：embedding 维度是否正确
+- `test_retriever.py`：检索是否返回相关 chunks
+- `test_reranker.py`：rerank 是否提升质量
+
+### 6.2 集成测试
+- `test_pipeline.py`：端到端测试（PDF → 问答）
+- 测试用例：
+  - 简单事实问答："XX 公司 2024 年营收是多少？"
+  - 表格问答："XX 公司的毛利率趋势如何？"
+  - 对比问答："XX 公司和 YY 公司的营收对比？"
+
+### 6.3 评估指标
+- **检索准确率**：top-5 命中率（人工标注正确答案）
+- **回答准确率**：LLM-as-judge 评分（1-5 分）
+- **引用准确率**：回答中的引用是否真实存在
+
+## 七、风险与应对
+
+### 7.1 风险
+- **Docling 安装复杂**：依赖多，可能安装失败
+- **表格解析质量**：复杂表格可能解析错误
+- **检索质量不稳定**：混合检索 + rerank 可能不够
+
+### 7.2 应对
+- **Docling**：先用 PyPDF2 跑通基础流程，后续升级
+- **表格解析**：手动标注 10 个表格测试，评估质量
+- **检索质量**：建立 30 条 QA 测试集，持续优化
+
+## 八、交付物
+
+1. **代码**：`src/rag_agent/` 目录，包含所有模块
+2. **测试**：`tests/` 目录，包含单元测试和集成测试
+3. **文档**：`docs/` 目录，包含 spec.md 和 项目讲解.html
+4. **数据**：`data/` 目录，包含测试用的 PDF 文档
+5. **报告**：评估报告，包含检索准确率和回答准确率
+
+## 十、时间估算
+
+| 阶段 | 任务 | 预估时间 |
+|---|---|---|
+| Phase 1 | 基础 RAG | 2 天 |
+| Phase 2 | 查询路由 | 1 天 |
+| Phase 3 | 检索优化 | 1 天 |
+| Phase 4 | 表格处理 | 1 天 |
+| Phase 5 | UI 与部署 | 1 天 |
+| **总计** | | **6 天** |
+
+## 十、成功标准
+
+1. **功能完整**：能解析 PDF、检索、生成回答、附带引用
+2. **检索准确**：top-5 命中率 ≥ 80%（30 条测试集）
+3. **回答质量**：LLM-as-judge 平均评分 ≥ 4.0（5 分制）
+4. **代码质量**：所有模块有完整 docstring，测试覆盖率 ≥ 80%
+5. **文档完整**：spec.md + 项目讲解.html + README.md
