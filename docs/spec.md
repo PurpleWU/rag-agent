@@ -52,6 +52,7 @@
 | 模块 | 职责 | 技术选型 |
 |---|---|---|
 | `router.py` | **查询路由**：识别问题类型，决定检索策略 | LLM 分类 + 规则引擎 |
+| `metadata_extractor.py` | **元数据提取**：从 PDF 提取结构化标签（公司/年份/类型/章节） | 规则 90% + LLM 10% |
 | `query_preprocessor.py` | **Query 预处理**：改写/扩展 query，提高检索精度 | 规则引擎 + 小模型 |
 | `metadata_filter.py` | **元数据预过滤**：用元数据缩小检索范围 | FAISS filter |
 | `parser.py` | PDF 解析，保留表格结构 | Docling（冠军方案） |
@@ -261,7 +262,7 @@ def build_vector_db(chunks: list[Document]) -> VectorDB:
     """
 ```
 
-### 3.2 检索与生成接口
+### 3.3 检索与生成接口
 
 ```python
 def retrieve(query: str, vector_db: VectorDB, top_k: int = 20) -> list[Document]:
@@ -303,7 +304,7 @@ def generate_answer(query: str, chunks: list[Document]) -> str:
     """
 ```
 
-### 3.3 优化模块接口
+### 3.5 优化模块接口
 
 ```python
 class QueryPreprocessor:
@@ -362,7 +363,46 @@ class PromptCompressor:
         """
 ```
 
-### 3.4 Pipeline 接口
+### 3.4 元数据提取接口
+
+```python
+def parse_filename(filename: str) -> dict:
+    """
+    第一层：从文件名提取元数据（零成本，毫秒级）
+    
+    Args:
+        filename: 文件名，约定格式 {公司}_{年份}{文档类型}.pdf
+    
+    Returns:
+        dict: {"company": str|None, "year": str|None, "doc_type": str}
+    """
+
+def detect_section(text: str) -> str:
+    """
+    第二层：从 chunk 文本识别所属章节（关键词表，零成本）
+    
+    Returns:
+        str: 章节名（财务数据/风险提示/业务分析/管理层讨论/其他）
+    """
+
+def fill_missing_by_llm(text: str, metadata: dict, llm) -> dict:
+    """
+    第三层：仅对缺失字段调用 LLM 兜底（约 10% 文档）
+    
+    Returns:
+        dict: 补充完整后的元数据
+    """
+
+def extract_metadata(pdf_path: str, text: str, llm=None) -> dict:
+    """
+    三层极简元数据提取（规则 90% + LLM 10%）
+    
+    Returns:
+        dict: company / year / doc_type / section / source
+    """
+```
+
+### 3.6 Pipeline 接口
 
 ```python
 class RAGPipeline:
@@ -413,14 +453,138 @@ class RAGPipeline:
 - **为什么需要 rerank**：初始检索 top-20 噪声大，rerank 提升质量
 - **为什么用 LLM 而不是 cross-encoder**：复用现有 Qwen API，无需额外模型
 
-## 五、实现路线图
+## 五、元数据提取方案（性价比最优）
+
+### 5.1 核心思路
+
+投研场景的文件命名通常很规范（`贵州茅台_2024年报.pdf`），**80-90% 的元数据可以用零成本的规则提取**，LLM 只用于兜底。
+
+**三层极简架构**：
+```
+PDF 文件
+  ↓ 第一层：文件名规则（毫秒级，零成本）
+  company + year + doc_type
+  ↓ 第二层：关键词表（毫秒级，零成本）
+  section（章节识别）
+  ↓ 第三层：LLM 兜底（仅 10% 场景，秒级）
+  缺失字段补充
+```
+
+### 5.2 实现代码（50 行搞定）
+
+```python
+# ===== 第一层：文件名规则 =====
+# 约定文件名格式：{公司}_{年份}{文档类型}.pdf
+# 例：贵州茅台_2024年报.pdf / 宁德时代_2023研报.pdf
+
+def parse_filename(filename: str) -> dict:
+    """从文件名提取元数据（零成本）"""
+    stem = Path(filename).stem
+    parts = stem.split("_")
+    
+    company = parts[0] if parts else None  # "贵州茅台"
+    
+    year_match = re.search(r"(20\d{2})", stem)
+    year = year_match.group(1) if year_match else None
+    
+    # 文档类型关键词表（一次性维护）
+    doc_type_map = {
+        "年报": "annual_report", "中报": "interim_report",
+        "研报": "research_report", "新闻": "news",
+        "季报": "quarterly_report"
+    }
+    doc_type = "unknown"
+    for kw, dt in doc_type_map.items():
+        if kw in stem:
+            doc_type = dt
+            break
+    
+    return {"company": company, "year": year, "doc_type": doc_type}
+
+
+# ===== 第二层：章节关键词表 =====
+# 年报/研报的章节标题有固定模式
+SECTION_KEYWORDS = {
+    "财务数据": ["营业收入", "净利润", "毛利率", "资产负债表"],
+    "风险提示": ["风险", "不确定性", "警示"],
+    "业务分析": ["主营业务", "业务概要", "经营情况"],
+    "管理层讨论": ["管理层讨论", "MD&A", "董事会报告"]
+}
+
+def detect_section(text: str) -> str:
+    """从 chunk 文本识别所属章节（零成本）"""
+    for section, keywords in SECTION_KEYWORDS.items():
+        if any(kw in text for kw in keywords):
+            return section
+    return "其他"
+
+
+# ===== 第三层：LLM 兜底（仅 10%）=====
+def fill_missing_by_llm(text: str, metadata: dict, llm) -> dict:
+    """只让 LLM 填补缺失字段（省钱）"""
+    missing = [k for k in ["company", "year", "doc_type"] if not metadata.get(k)]
+    if not missing:
+        return metadata  # 规则已全提取，不调 LLM
+    
+    prompt = f"从文本提取 {', '.join(missing)}，返回 JSON：\n{text[:500]}"
+    # ... 调用 LLM
+```
+
+### 5.3 为什么性价比最高
+
+| 维度 | 纯规则 | 纯 LLM | 纯人工 | **本方案** |
+|---|---|---|---|---|
+| 成本 | 0 | 高 | 高（人力） | **极低** |
+| 速度 | 毫秒 | 秒 | 小时 | **毫秒** |
+| 准确率 | 80% | 90% | 100% | **95%** |
+| 维护成本 | 低 | 中 | 高 | **低** |
+| 可扩展性 | 中 | 高 | 低 | **高** |
+
+### 5.4 关键决策
+
+**只保留 4 个核心标签**（ROI 最高）：
+- `company`（公司）—— 过滤 ROI 最高
+- `year`（年份）—— 过滤 ROI 高
+- `doc_type`（文档类型）—— 路由依据
+- `section`（章节）—— 检索精度提升
+
+**砍掉的标签**（ROI 低）：
+- ~~industry~~：公司数量有限，硬编码即可
+- ~~sentiment~~：投研场景不需要
+- ~~importance~~：人工标注成本太高
+- ~~key_metrics~~：LLM 提取不准，不如不标
+
+**文件名规范是唯一约束**：
+- 约定 `{公司}_{年份}{类型}.pdf`
+- 不符合规范的走 LLM 兜底（约 10%）
+
+### 5.5 预期效果
+
+| 指标 | 数值 |
+|---|---|
+| 规则覆盖率 | 90%（零成本） |
+| LLM 调用率 | 10%（省钱） |
+| 平均元数据提取耗时 | < 10ms |
+| 元数据准确率 | 95%+ |
+| 检索时过滤掉的无关 chunks | 80%+ |
+| LLM 输入 token 减少 | 50%+ |
+
+### 5.6 落地步骤（半天搞定）
+
+1. **规范现有文件名**（一次性，30 分钟）
+2. **写 50 行规则代码**（1 小时）
+3. **跑一遍索引**（验证元数据提取）
+4. **集成到 retriever**（加 filter 参数）
+
+## 六、实现路线图
 
 ### Phase 1：基础 RAG（2 天）
 - [ ] `parser.py`：PDF 解析（先用 PyPDF2，后续升级 Docling）
 - [ ] `splitter.py`：文档切分
+- [ ] `metadata_extractor.py`：三层元数据提取（文件名规则 → 关键词表 → LLM 兜底）
 - [ ] `embedder.py`：embedding 生成
-- [ ] `vectordb.py`：FAISS 向量库（含元数据提取）
-- [ ] `retriever.py`：基础向量检索
+- [ ] `vectordb.py`：FAISS 向量库（chunk 附带 company/year/doc_type/section）
+- [ ] `retriever.py`：基础向量检索（支持元数据 filter）
 - [ ] `generator.py`：基础生成
 - [ ] `pipeline.py`：基础流水线（无路由、无优化）
 - [ ] 测试：用 1 份年报测试端到端
@@ -454,46 +618,52 @@ class RAGPipeline:
 - [ ] CLI 接口
 - [ ] 测试：完整功能测试
 
-## 六、测试策略
+## 七、测试策略
 
-### 6.1 单元测试
+### 7.1 单元测试
 - `test_parser.py`：PDF 解析是否正确提取文本和表格
 - `test_splitter.py`：切分是否符合 chunk_size 和 overlap
 - `test_embedder.py`：embedding 维度是否正确
-- `test_retriever.py`：检索是否返回相关 chunks
+- `test_metadata_extractor.py`：文件名规则/关键词表/LLM 兜底三层提取
+- `test_retriever.py`：检索是否返回相关 chunks；filter 是否正确生效
 - `test_reranker.py`：rerank 是否提升质量
 
-### 6.2 集成测试
+### 7.2 集成测试
 - `test_pipeline.py`：端到端测试（PDF → 问答）
 - 测试用例：
   - 简单事实问答："XX 公司 2024 年营收是多少？"
   - 表格问答："XX 公司的毛利率趋势如何？"
   - 对比问答："XX 公司和 YY 公司的营收对比？"
+  - 元数据过滤："2023 年之前的研报里提到了什么风险？"（验证 doc_type/year 过滤）
 
-### 6.3 评估指标
+### 7.3 评估指标
 - **检索准确率**：top-5 命中率（人工标注正确答案）
 - **回答准确率**：LLM-as-judge 评分（1-5 分）
 - **引用准确率**：回答中的引用是否真实存在
+- **元数据覆盖率**：规则提取命中率（目标 ≥ 90%）
 
-## 七、风险与应对
+## 八、风险与应对
 
-### 7.1 风险
+### 8.1 风险
 - **Docling 安装复杂**：依赖多，可能安装失败
 - **表格解析质量**：复杂表格可能解析错误
-- **检索质量不稳定**：混合检索 + rerank 可能不够
+- **检索质量不稳定**：分层检索 + rerank 可能不够
+- **文件名不规范**：历史 PDF 命名混乱，规则提取率低于 90%
 
-### 7.2 应对
+### 8.2 应对
 - **Docling**：先用 PyPDF2 跑通基础流程，后续升级
 - **表格解析**：手动标注 10 个表格测试，评估质量
 - **检索质量**：建立 30 条 QA 测试集，持续优化
+- **文件名不规范**：一次性批量重命名脚本 + LLM 兜底提取缺失字段
 
-## 八、交付物
+## 九、交付物
 
 1. **代码**：`src/rag_agent/` 目录，包含所有模块
 2. **测试**：`tests/` 目录，包含单元测试和集成测试
 3. **文档**：`docs/` 目录，包含 spec.md 和 项目讲解.html
 4. **数据**：`data/` 目录，包含测试用的 PDF 文档
 5. **报告**：评估报告，包含检索准确率和回答准确率
+6. **元数据清单**：`data/metadata.csv`，记录每份 PDF 提取出的 company/year/doc_type，便于人工抽查
 
 ## 十、时间估算
 
@@ -523,5 +693,6 @@ class RAGPipeline:
 1. **功能完整**：能解析 PDF、检索、生成回答、附带引用
 2. **检索准确**：top-5 命中率 ≥ 80%（30 条测试集）
 3. **回答质量**：LLM-as-judge 平均评分 ≥ 4.0（5 分制）
-4. **代码质量**：所有模块有完整 docstring，测试覆盖率 ≥ 80%
-5. **文档完整**：spec.md + 项目讲解.html + README.md
+4. **元数据有效**：规则提取覆盖率 ≥ 90%，带 filter 检索的无关 chunk 过滤率 ≥ 80%
+5. **代码质量**：所有模块有完整 docstring，测试覆盖率 ≥ 80%
+6. **文档完整**：spec.md + 项目讲解.html + README.md
