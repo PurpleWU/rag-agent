@@ -1,10 +1,15 @@
 #!/usr/bin/env python
-"""FAQ 模糊匹配的语义护栏回归测试（真实 embedding）。
-
-背景：纯向量阈值挡不住"营收"vs"净利润"（实测相似度 0.9635 > 0.9），
-本脚本用 DashScope 真实 embedding 跑一遍正反例，确认护栏有效。
-
-    .venv/bin/python scripts/eval_faq_guard.py
+"""
+【为什么存在】把"FAQ 模糊匹配串台"这个真实 bug 的修复固化成可重跑的回归脚本。
+  纯向量阈值挡不住"营收"vs"净利润"（实测相似度 0.9635 > 0.9），
+  单测里注入的是固定分数，验证不了真实 embedding 下的行为，所以单独用真实服务跑一遍。
+【功能】
+  - 以一条真实 FAQ 问法为基准，跑 4 条正例 + 4 条反例
+  - 打印每条的真实相似度、护栏判定、期望命中与实际命中
+  - 有任何一条不符即返回非 0 退出码，可直接接进 CI
+【使用方法】
+  .venv/bin/python scripts/eval_faq_guard.py
+  # 输出：8/8 通过；失败时逐条标出 FAIL
 """
 
 from __future__ import annotations
@@ -37,6 +42,11 @@ CASES = [
 
 
 def main() -> int:
+    """
+    【功能】逐条跑回归用例并汇总结果
+    【返回】0 表示全部符合预期，1 表示有用例不符合
+    【使用方法】python scripts/eval_faq_guard.py
+    """
     sim = cli._touch_sim
     from rag_agent.faq import _semantically_compatible
 
@@ -44,6 +54,7 @@ def main() -> int:
     for query, expect_hit, why in CASES:
         score = sim(query, BASE, offline=False, dim=1024)
         guard = _semantically_compatible(query, BASE)
+        # 与实际命中逻辑保持一致：分数过阈值 且 护栏通过
         hit = score >= 0.9 and guard
         passed = hit == expect_hit
         ok += passed

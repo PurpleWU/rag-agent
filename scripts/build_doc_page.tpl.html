@@ -65,7 +65,7 @@
 
 <nav>
   <a href="#arch">架构</a><a href="#tree">目录结构</a><a href="#flow">问答链路</a>
-  <a href="#guard">语义护栏</a><a href="#modules">代码模块</a><a href="#tdd">TDD 过程</a>
+  <a href="#guard">语义护栏</a><a href="#comment">注释规范</a><a href="#modules">代码模块</a><a href="#tdd">TDD 过程</a>
   <a href="#run">运行方式</a><a href="#stats">实测数据</a>
 </nav>
 
@@ -180,11 +180,45 @@ sequenceDiagram
 <p>回归结果：<span class="ok">8/8 通过</span>（4 正例 + 4 反例），脚本 <span class="kbd">scripts/eval_faq_guard.py</span>，用真实 embedding 跑，可随时重跑。</p>
 <p class="role">注意「毛利率」那条：护栏返回 True，拦住它的是阈值。两道防线各管一段——阈值管"够不够像"，护栏管"是不是同一件事"。</p>
 
-<h2 id="modules">五、代码模块详解</h2>
+<h2 id="comment">五、注释规范（与 invest-agent 项目一致）</h2>
+<p>模块文件头统一四段；每个函数/类再写一段。所有描述必须写<b>为什么</b>，不能只写"这个函数做了什么"。</p>
+<table>
+  <tr><th>位置</th><th>标签</th><th>写什么</th></tr>
+  <tr><td rowspan="3">文件头</td><td>【为什么存在】</td><td>这个模块解决什么问题；若不这样设计会出什么错</td></tr>
+  <tr><td>【功能】</td><td>逐条列出对外提供的函数/类，一条一行</td></tr>
+  <tr><td>【使用方法】</td><td>可直接复制的调用示例，带注释标注返回值</td></tr>
+  <tr><td rowspan="3">函数 / 类</td><td>【功能】</td><td>职责一句话</td></tr>
+  <tr><td>【参数】/【返回】</td><td>逐个参数说明含义、取值范围；返回值结构</td></tr>
+  <tr><td>【使用方法】/【为什么这样写】</td><td>调用示例；这个实现为什么是这样、踩过什么坑</td></tr>
+</table>
+<pre class="code">"""
+【为什么存在】把 embedding 抽成可注入的 callable，让同一套业务代码能跑两种模式：
+  生产用 DashScope 的真实向量，单测用本地确定性向量。
+  若测试直接打真实 API，会又慢又因网络抖动变红，测试就失去"出红灯即代码有问题"的意义。
+【功能】
+  - HashEmbedder: 字符级 hash 向量，纯本地可复现，供单测使用
+  - DashScopeEmbedder: 生产实现，调用 DashScope text-embedding-v3
+【使用方法】
+  emb = DashScopeEmbedder()
+  vec = emb.embed("营收是多少")   # → list[float]，已归一化
+"""
+
+def fill_missing_by_llm(text: str, metadata: dict, llm: Callable[[str], str]) -> dict:
+    """
+    【功能】第三层：仅对缺失字段调用 LLM 兜底
+    【参数】text: 正文（只截前 800 字）；metadata: 已打好的元数据
+    【返回】补充完整后的 metadata
+    【使用方法】fill_missing_by_llm("正文", {"company": None}, my_llm)
+    【为什么这样写】索引是批量任务，一次 API 抖动不能让整批失败，
+      所以异常与脏 JSON 全部静默吞掉，最差退化为"字段留空"
+    """</pre>
+<p class="role">本页"代码模块详解"里的代码不是手抄的——由 <span class="kbd">extract_symbols()</span> 用 ast 从源文件按符号名抽取，改代码后重跑脚本即同步。</p>
+
+<h2 id="modules">六、代码模块详解</h2>
 <p>每个模块分三块：<b>作用</b>、<b>为什么存在</b>（设计动机）、<b>怎么用</b>，最后是关键代码及其注释。</p>
 {{MODULES}}
 
-<h2 id="tdd">六、TDD 执行过程</h2>
+<h2 id="tdd">七、TDD 执行过程</h2>
 <table>
   <tr><th>阶段</th><th>动作</th><th>结果</th></tr>
   <tr><td>1. 红灯</td><td>先写 5 个测试文件（metadata / splitter / vectordb / faq / pipeline）</td><td>5 个 collection error，全部红灯</td></tr>
@@ -203,7 +237,7 @@ sequenceDiagram
   <tr><td>问"营收增速"被答成营收绝对值</td><td>真实环境手工验证</td><td>加语义护栏</td></tr>
 </table>
 
-<h2 id="run">七、运行方式</h2>
+<h2 id="run">八、运行方式</h2>
 <pre class="code"># 环境（首次）
 uv venv --python /usr/local/bin/python3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,pdf]"
@@ -234,7 +268,7 @@ uv pip install --python .venv/bin/python -e ".[dev,pdf]"
 出处：
   [1] 宁德时代_2023年报.txt  财务数据</pre>
 
-<h2 id="stats">八、实测数据</h2>
+<h2 id="stats">九、实测数据</h2>
 <p><b>测试：</b>{{PASSED}}</p>
 <table>
   <tr><th>模块</th><th>语句数</th><th>未覆盖</th><th>覆盖率</th></tr>
@@ -250,7 +284,7 @@ uv pip install --python .venv/bin/python -e ".[dev,pdf]"
   <tr><td>FAQ 拦截率</td><td class="warn">未统计</td><td>spec 里 50–70% 是行业经验值，不是实测</td></tr>
 </table>
 
-<h2>九、已知不足</h2>
+<h2>十、已知不足</h2>
 <table>
   <tr><th>问题</th><th>影响</th><th>计划</th></tr>
   <tr><td>切分按字符滑窗，未接 PDF 版面结构</td><td>表格会被切碎，年报表格题答不准</td><td>换 Docling 保留表格结构（spec Phase 5）</td></tr>

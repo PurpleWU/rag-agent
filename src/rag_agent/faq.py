@@ -1,11 +1,28 @@
-"""预设答案（FAQ 直出层）。
+"""
+【为什么存在】实现"预设答案直出层"，让高频、答案确定的投研问题完全跳过检索与 LLM。
+  投研问答的意图空间很小（公司数有限、指标有限、问法有限），
+  命中预置答案时不仅快，而且答案经过人工确认，比模型现编更可信。
+  但模糊匹配风险极高：向量对"净利润是多少"和"营收是多少"能给 0.9635，
+  比合法缩写"茅台2024营收"的 0.9435 还高，只靠阈值必串台，所以必须加语义护栏。
+【功能】
+  - _load(): 从 jsonl 加载 FAQ 库，坏行跳过、缺 sources 的条目丢弃
+  - check(): 三层匹配（精确 → 向量模糊+语义护栏 → 模板填槽），命中自动计数
+  - add(): 新增条目（强制带 sources，否则拒绝入库）
+  - invalidate(): 源文档变更时删除过期条目
+  - hit_report(): 按命中次数排序，筛出长期零命中该淘汰的条目
+【使用方法】
+  from rag_agent.faq import FAQChecker
+  from rag_agent.embedder import CosineEmbedSim, DashScopeEmbedder
 
-命中顺序：精确 → 模糊（向量相似度 >= 阈值）→ 模板填充。
+  sim = CosineEmbedSim(DashScopeEmbedder().embed_batch)
+  checker = FAQChecker("data/faq.jsonl", embed_fn=sim, threshold=0.9)
 
-两条投研场景的硬约束（spec 6.3 / 6.4）：
-1. 每条都必须带 sources，否则答案不可追溯，入库直接拒绝
-2. 模板条目只能参与"模板匹配"，不能进模糊匹配——否则会拿带占位符的
-   文本当作答案返回
+  hit = checker.check("贵州茅台2024年营收是多少")
+  # → {"faq_id": "faq_0001", "match_type": "exact", "answer": "...",
+  #    "sources": [...], "score": 1.0}；未命中返回 None
+
+  checker.add(question="五粮液2024年净利润多少", answer="318.5亿元",
+              sources=[{"file": "五粮液_2024年报.pdf", "page": 8}])
 """
 
 from __future__ import annotations
@@ -45,7 +62,15 @@ INTENT_TERMS = (
 
 
 def _terms(text: str, vocab: tuple[str, ...], synonyms: dict[str, str] | None = None) -> set[str]:
-    """抽取词表命中项，并按同义词表归一。"""
+    """
+    【功能】抽取文本中命中的词表项，并按同义词表归一到标准名
+    【参数】
+      text: 待抽取文本
+      vocab: 词表
+      synonyms: 同义词映射（别名 -> 标准名）
+    【返回】set[str]，已归一的词集合
+    【使用方法】内部调用，无需直接使用
+    """
     found: set[str] = set()
     for term in vocab:
         if term in text:
@@ -58,17 +83,38 @@ def _terms(text: str, vocab: tuple[str, ...], synonyms: dict[str, str] | None = 
 
 
 def metrics_of(text: str) -> set[str]:
-    """问题涉及哪些财务指标（已按同义词归一）。"""
+    """
+    【功能】判断一段文本涉及哪些财务指标（已按同义词归一）
+    【参数】text: 用户问题或 FAQ 条目里的问题
+    【返回】set[str]，如 {"营收"} 或 {"净利润"}
+    【使用方法】
+      metrics_of("贵州茅台2024年营业收入是多少")  # → {"营收"}
+      metrics_of("贵州茅台2024年净利润是多少")    # → {"净利润"}
+    """
     return _terms(text, METRIC_TERMS + tuple(METRIC_SYNONYMS), METRIC_SYNONYMS)
 
 
 def normalize(text: str) -> str:
-    """去掉空白和标点，统一全半角——"茅台营收？" 与 "茅台营收" 视为同一句。"""
+    """
+    【功能】去掉空白和标点、统一全半角，用于精确匹配
+    【参数】text: 原始问题
+    【返回】str
+    【使用方法】
+      normalize("茅台营收？")  # → "茅台营收"
+    【为什么这样写】用户多打一个问号或空格，不该导致 FAQ 失效
+    """
     return _PUNCT_RE.sub("", unicodedata.normalize("NFKC", text)).lower()
 
 
 class FAQChecker:
-    """FAQ 库的加载、匹配、维护。"""
+    """
+    【功能】FAQ 库的加载、三层匹配与维护
+    【为什么这样写】把相似度函数做成参数注入：
+      生产用真实 embedding，测试用固定分数，阈值分支才能被精确验证
+    【使用方法】
+      checker = FAQChecker("data/faq.jsonl", embed_fn=sim_fn, threshold=0.9)
+      hit = checker.check("茅台营收")
+    """
 
     def __init__(
         self,
@@ -77,10 +123,13 @@ class FAQChecker:
         threshold: float = 0.9,
     ):
         """
-        Args:
-            path: jsonl 文件路径
-            embed_fn: (query, question) -> 相似度，注入以便测试和替换实现
-            threshold: 模糊匹配阈值，宁漏不错
+        【功能】加载 FAQ 库并建好精确匹配索引
+        【参数】
+          path: jsonl 文件路径（不存在不报错，从空库开始）
+          embed_fn: (query, question) -> 相似度，注入以便测试与替换实现
+          threshold: 模糊匹配阈值，默认 0.9，宁漏不错
+        【使用方法】
+          FAQChecker("data/faq.jsonl", embed_fn=CosineEmbedSim(emb.embed_batch))
         """
         self.path = Path(path)
         self._sim = embed_fn
@@ -91,6 +140,12 @@ class FAQChecker:
     # ---------- 加载与持久化 ----------
 
     def _load(self) -> list[dict]:
+        """
+        【功能】从 jsonl 加载全部条目
+        【为什么这样写】逐行解析，坏行跳过、缺 id 或缺 sources 的条目直接丢弃：
+          一条脏数据不能让整个库加载失败，也不能让无出处的答案混进来
+        【使用方法】内部调用，构造时自动执行
+        """
         if not self.path.exists():
             return []
         entries = []
@@ -108,11 +163,13 @@ class FAQChecker:
         return entries
 
     def _append_to_disk(self, entry: dict) -> None:
+        """【功能】追加一条到 jsonl，O(1) 写不重写全库【使用方法】内部调用"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def _rewrite_disk(self) -> None:
+        """【功能】重写整个 jsonl（删除条目时用）【使用方法】内部调用"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.entries),
@@ -122,7 +179,17 @@ class FAQChecker:
     # ---------- 匹配 ----------
 
     def check(self, query: str, entities: dict | None = None) -> dict | None:
-        """三层匹配，命中返回结果字典，未命中返回 None。"""
+        """
+        【功能】三层匹配入口：精确 → 向量模糊（+语义护栏）→ 模板填槽
+        【参数】
+          query: 用户问题
+          entities: 模板填充所需实体，如 {"company": "比亚迪", "year1": "2022", ...}
+        【返回】dict（faq_id / match_type / answer / sources / score）或 None
+        【使用方法】
+          checker.check("茅台营收")
+          checker.check("比亚迪的毛利率趋势如何", entities={"company": "比亚迪", ...})
+        【为什么这样写】用 or 串联，短路求值天然实现"前一层命中就不走下一层"
+        """
         hit = self._check_exact(query) or self._check_fuzzy(query) or self._check_template(
             query, entities
         )
@@ -131,6 +198,7 @@ class FAQChecker:
         return hit
 
     def _result(self, entry: dict, match_type: str, answer: str, sources, score=1.0) -> dict:
+        """【功能】统一结果结构，保证任何一层命中都带 sources【使用方法】内部调用"""
         return {
             "faq_id": entry["id"],
             "match_type": match_type,
@@ -140,12 +208,20 @@ class FAQChecker:
         }
 
     def _check_exact(self, query: str) -> dict | None:
+        """【功能】第一层：归一化后字典查找，O(1)【使用方法】check() 内部调用"""
         entry = self._exact.get(normalize(query))
         if not entry:
             return None
         return self._result(entry, "exact", entry["answer"], entry["sources"])
 
     def _check_fuzzy(self, query: str) -> dict | None:
+        """
+        【功能】第二层：向量模糊匹配 + 语义护栏
+        【为什么这样写】同一意图的问法太多，精确匹配覆盖率不够；
+          但只用阈值一定会串台（见 _semantically_compatible 的实测数据），
+          所以阈值只是第一道闸，语义护栏才是决定性的那一道
+        【使用方法】check() 内部调用
+        """
         best, best_score = None, 0.0
         for entry in self.entries:
             if not entry.get("answer"):  # 模板条目不参与模糊匹配
@@ -158,6 +234,16 @@ class FAQChecker:
         return None
 
     def _check_template(self, query: str, entities: dict | None) -> dict | None:
+        """
+        【功能】第三层：模板填槽
+        【参数】
+          query: 用户问题
+          entities: 填充模板用的实体字典
+        【返回】dict 或 None
+        【使用方法】check() 内部调用
+        【为什么这样写】只在槽位齐全时命中：
+          缺一个槽就返回 None 交给正常 RAG，绝不用半成品模板糊弄用户
+        """
         if not entities:
             return None
         for entry in self.entries:
@@ -179,6 +265,7 @@ class FAQChecker:
         return None
 
     def _bump(self, faq_id: str) -> None:
+        """【功能】命中计数 +1，供 hit_report() 淘汰零命中条目【使用方法】内部调用"""
         for e in self.entries:
             if e["id"] == faq_id:
                 e["hits"] = e.get("hits", 0) + 1
@@ -194,7 +281,20 @@ class FAQChecker:
         template: str | None = None,
         tags: Sequence[str] | None = None,
     ) -> str:
-        """新增条目。没有 sources 一律拒绝——投研答案必须可追溯。"""
+        """
+        【功能】新增一条 FAQ
+        【参数】
+          question: 标准问法
+          answer: 答案正文（模板条目可为 None）
+          sources: 出处列表，如 [{"file": "x.pdf", "page": 12}]，必填
+          template: 答案模板（含 {company} 等占位符），与 answer 二选一
+          tags: 标签，模板匹配时拿第一个 tag 判断问题类型
+        【返回】新增条目的 id
+        【使用方法】
+          checker.add("五粮液2024净利润", "318.5亿元", sources=[{"file": "五粮液_2024年报.pdf"}])
+        【为什么这样写】没有 sources 一律 raise：投研场景里无出处的答案等于错误答案，
+          这个约束放在写入端，比事后检查更可靠
+        """
         if not sources:
             raise ValueError("FAQ 条目必须带 sources，投研答案不可无出处")
         if not answer and not template:
@@ -217,7 +317,13 @@ class FAQChecker:
         return entry["id"]
 
     def invalidate(self, faq_id: str) -> bool:
-        """源文档变更或答案过期时删除条目。"""
+        """
+        【功能】删除一条 FAQ（源文档更新后旧答案必须失效）
+        【参数】faq_id: 条目 id
+        【返回】bool，是否真的删掉了
+        【使用方法】
+          checker.invalidate("faq_0001")
+        """
         before = len(self.entries)
         self.entries = [e for e in self.entries if e["id"] != faq_id]
         if len(self.entries) == before:
@@ -227,7 +333,13 @@ class FAQChecker:
         return True
 
     def hit_report(self) -> list[dict]:
-        """给月度维护用：按命中次数升序，长期 0 命中的应淘汰。"""
+        """
+        【功能】按月维护用：列出所有条目及命中次数，升序排列
+        【返回】list[dict]，每项含 id / question / hits
+        【使用方法】
+          for row in checker.hit_report()[:5]:
+              print(row)   # 排最前的是长期零命中，考虑淘汰
+        """
         return sorted(
             ({"id": e["id"], "question": e["question"], "hits": e.get("hits", 0)} for e in self.entries),
             key=lambda d: d["hits"],
@@ -235,15 +347,20 @@ class FAQChecker:
 
 
 def _semantically_compatible(query: str, question: str) -> bool:
-    """模糊命中前的语义护栏。
-
-    向量相似度对"营收是多少"和"净利润是多少"能给出 0.96 的高分（实测），
-    因此单靠阈值一定会把不同指标的答案串台。这里要求：
-    1. 涉及同一财务指标（同义词已归一，营业收入 ≈ 营收）
-    2. 意图完全一致（增速 ≠ 绝对值）
-
-    任一方未涉及指标/意图时放行——护栏只负责挡住"明确不同"的情况，
-    不负责判断"足够相似"。
+    """
+    【功能】模糊命中前的语义护栏
+    【参数】
+      query: 用户问题
+      question: 候选 FAQ 条目的标准问法
+    【返回】bool，True 表示语义上可以复用这条答案
+    【使用方法】_check_fuzzy() 内部调用
+    【为什么这样写】实测 DashScope text-embedding-v3：
+      "净利润是多少" vs "营收是多少" = 0.9635
+      "茅台2024营收" vs "营收是多少" = 0.9435
+      阈值无法同时满足"拦住前者"和"放过后者"，所以拆成两个正交条件：
+        1. 指标必须同类（同义词归一后相交，营业收入 ≈ 营收）
+        2. 意图必须完全相等（增速 ≠ 绝对值）
+      任一方未出现指标/意图时放行——护栏只负责挡"明确不同"，不判断"足够相似"
     """
     q_metrics, e_metrics = metrics_of(query), metrics_of(question)
     if q_metrics and e_metrics and not (q_metrics & e_metrics):
@@ -255,6 +372,7 @@ def _semantically_compatible(query: str, question: str) -> bool:
 
 
 def _today() -> str:
+    """【功能】返回今天日期字符串（写 created_at / updated_at 用）"""
     from datetime import date
 
     return date.today().isoformat()
