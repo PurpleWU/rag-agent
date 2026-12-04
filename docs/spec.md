@@ -16,7 +16,8 @@
 2. **向量化**：将文档切分为 chunk，生成 embedding
 3. **检索**：根据用户问题检索相关 chunk
 4. **生成**：基于检索结果，LLM 生成回答
-5. **引用**：回答附带出处（文件名、页码、章节）
+5. **元数据**：解析时自动打标（公司/年份/文档类型/章节），检索时先过滤再召回
+6. **引用**：回答附带出处（文件名、页码、章节）
 
 ## 二、架构设计
 
@@ -40,10 +41,10 @@
 │  │ Parser   │  │ Splitter │  │ Embedder │  │ VectorDB │   │
 │  │ Docling  │  │ 递归切分 │  │ Qwen     │  │ FAISS    │   │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐                 │
-│  │ Retriever│  │ Reranker │  │ Generator│                 │
-│  │ 混合检索 │  │ LLM      │  │ Qwen     │                 │
-│  └──────────┘  └──────────┘  └──────────┘                 │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐   │
+│  │ Retriever│  │ Reranker │  │ Generator│  │ Metadata │   │
+│  │ 分层检索 │  │ LLM      │  │ Qwen     │  │ 规则+LLM │   │
+│  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -124,7 +125,7 @@ LLM 生成回答 + 引用出处
 #### 2.5.1 元数据预过滤
 - **原理**：在检索前用元数据（公司名、时间、文档类型）先缩小范围
 - **效果**：检索量减少 80%+，LLM 输入 token 减少 50%+，精度提升
-- **实现**：FAISS filter 参数
+- **实现**：FAISS filter 参数；元数据由 `metadata_extractor.py` 在索引阶段写入（规则 90% + LLM 10%，见第五章）
 
 #### 2.5.2 Query 预处理
 - **原理**：用规则或小模型做 query 改写/扩展，提高检索精度
@@ -304,6 +305,45 @@ def generate_answer(query: str, chunks: list[Document]) -> str:
     """
 ```
 
+### 3.4 元数据提取接口
+
+```python
+def parse_filename(filename: str) -> dict:
+    """
+    第一层：从文件名提取元数据（零成本，毫秒级）
+    
+    Args:
+        filename: 文件名，约定格式 {公司}_{年份}{文档类型}.pdf
+    
+    Returns:
+        dict: {"company": str|None, "year": str|None, "doc_type": str}
+    """
+
+def detect_section(text: str) -> str:
+    """
+    第二层：从 chunk 文本识别所属章节（关键词表，零成本）
+    
+    Returns:
+        str: 章节名（财务数据/风险提示/业务分析/管理层讨论/其他）
+    """
+
+def fill_missing_by_llm(text: str, metadata: dict, llm) -> dict:
+    """
+    第三层：仅对缺失字段调用 LLM 兜底（约 10% 文档）
+    
+    Returns:
+        dict: 补充完整后的元数据
+    """
+
+def extract_metadata(pdf_path: str, text: str, llm=None) -> dict:
+    """
+    三层极简元数据提取（规则 90% + LLM 10%）
+    
+    Returns:
+        dict: company / year / doc_type / section / source
+    """
+```
+
 ### 3.5 优化模块接口
 
 ```python
@@ -361,45 +401,6 @@ class PromptCompressor:
         Returns:
             str: 压缩后的 prompt
         """
-```
-
-### 3.4 元数据提取接口
-
-```python
-def parse_filename(filename: str) -> dict:
-    """
-    第一层：从文件名提取元数据（零成本，毫秒级）
-    
-    Args:
-        filename: 文件名，约定格式 {公司}_{年份}{文档类型}.pdf
-    
-    Returns:
-        dict: {"company": str|None, "year": str|None, "doc_type": str}
-    """
-
-def detect_section(text: str) -> str:
-    """
-    第二层：从 chunk 文本识别所属章节（关键词表，零成本）
-    
-    Returns:
-        str: 章节名（财务数据/风险提示/业务分析/管理层讨论/其他）
-    """
-
-def fill_missing_by_llm(text: str, metadata: dict, llm) -> dict:
-    """
-    第三层：仅对缺失字段调用 LLM 兜底（约 10% 文档）
-    
-    Returns:
-        dict: 补充完整后的元数据
-    """
-
-def extract_metadata(pdf_path: str, text: str, llm=None) -> dict:
-    """
-    三层极简元数据提取（规则 90% + LLM 10%）
-    
-    Returns:
-        dict: company / year / doc_type / section / source
-    """
 ```
 
 ### 3.6 Pipeline 接口
