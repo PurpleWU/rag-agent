@@ -52,12 +52,16 @@
 | 模块 | 职责 | 技术选型 |
 |---|---|---|
 | `router.py` | **查询路由**：识别问题类型，决定检索策略 | LLM 分类 + 规则引擎 |
+| `query_preprocessor.py` | **Query 预处理**：改写/扩展 query，提高检索精度 | 规则引擎 + 小模型 |
+| `metadata_filter.py` | **元数据预过滤**：用元数据缩小检索范围 | FAISS filter |
 | `parser.py` | PDF 解析，保留表格结构 | Docling（冠军方案） |
 | `splitter.py` | 文档切分为 chunk | LangChain RecursiveCharacterTextSplitter |
 | `embedder.py` | 生成 embedding | Qwen text-embedding-v3 |
 | `vectordb.py` | 向量存储与检索 | FAISS（多知识库：年报/研报/新闻） |
-| `retriever.py` | 混合检索（BM25 + 向量） | LangChain EnsembleRetriever |
+| `retriever.py` | **分层检索**：BM25 → 向量 → LLM rerank | LangChain EnsembleRetriever |
 | `reranker.py` | 重排序，提升检索质量 | LLM rerank（冠军方案） |
+| `cache.py` | **缓存机制**：缓存检索结果和 LLM 响应 | Redis / 内存缓存 |
+| `prompt_compressor.py` | **Prompt 压缩**：压缩 prompt，减少 token | LLMLingua / 规则 |
 | `generator.py` | 基于检索结果生成回答 | Qwen qwen-plus |
 | `pipeline.py` | 编排整个流程（含路由） | LangGraph（状态机） |
 
@@ -78,12 +82,19 @@
 2. **实体识别**：提取公司名、指标名、时间范围
 3. **策略选择**：根据问题类型选择检索策略和生成策略
 
-### 2.4 数据流（含路由）
+### 2.4 数据流（含路由 + 优化）
 
 ```
 用户问题
+  ↓ [cache.py]
+检查缓存（命中则直接返回）
+  ↓ [未命中]
+  ↓ [query_preprocessor.py]
+Query 预处理（改写/扩展/同义词）
   ↓ [router.py]
 问题类型分类 + 实体识别
+  ↓ [metadata_filter.py]
+元数据预过滤（公司/年份/文档类型）
   ↓
 ┌─────────────────────────────────────────────────────┐
 │ 路由策略选择                                         │
@@ -93,13 +104,46 @@
 │ • 推理类 → 多步检索，链式推理                        │
 │ • 跨文档类 → 多知识库并行检索 + 合并                 │
 └─────────────────────────────────────────────────────┘
-  ↓ [retriever.py]
-top-20 相关 chunks（混合检索：BM25 + 向量）
+  ↓ [retriever.py - 分层检索]
+第一层：BM25 快速筛选 top-50（毫秒级）
+  ↓
+第二层：向量检索精排 top-10（百毫秒级）
   ↓ [reranker.py]
-top-5 高质量 chunks（LLM 重排序）
+第三层：LLM rerank 最终排序 top-5（秒级）
+  ↓ [prompt_compressor.py]
+Prompt 压缩（减少 token，聚焦关键信息）
   ↓ [generator.py]
-回答 + 引用出处
+LLM 生成回答 + 引用出处
+  ↓ [cache.py]
+缓存结果（供下次查询）
 ```
+
+### 2.5 优化技术详解
+
+#### 2.5.1 元数据预过滤
+- **原理**：在检索前用元数据（公司名、时间、文档类型）先缩小范围
+- **效果**：检索量减少 80%+，LLM 输入 token 减少 50%+，精度提升
+- **实现**：FAISS filter 参数
+
+#### 2.5.2 Query 预处理
+- **原理**：用规则或小模型做 query 改写/扩展，提高检索精度
+- **效果**：检索精度提升 20-30%，减少 LLM 调用
+- **实现**：关键词提取 + 同义词扩展
+
+#### 2.5.3 分层检索
+- **原理**：先用轻量级方法快速筛选，再用重量级方法精排
+- **效果**：计算时间减少 60%，精度提升
+- **实现**：BM25 → 向量 → LLM rerank
+
+#### 2.5.4 缓存机制
+- **原理**：缓存检索结果和 LLM 响应，避免重复计算
+- **效果**：重复查询时间减少 90%+，LLM 成本减少 50%+
+- **实现**：Redis / 内存缓存
+
+#### 2.5.5 Prompt 压缩
+- **原理**：压缩 prompt，减少 token，同时提高精度
+- **效果**：LLM 计算时间减少 70%，精度提升
+- **实现**：LLMLingua / 规则压缩
 
 ## 三、接口定义
 
@@ -259,7 +303,66 @@ def generate_answer(query: str, chunks: list[Document]) -> str:
     """
 ```
 
-### 3.3 Pipeline 接口
+### 3.3 优化模块接口
+
+```python
+class QueryPreprocessor:
+    """Query 预处理器：改写/扩展 query，提高检索精度"""
+    
+    def preprocess(self, query: str) -> str:
+        """
+        预处理 query（改写/扩展/同义词）
+        
+        Args:
+            query: 原始问题
+        
+        Returns:
+            str: 预处理后的问题
+        """
+
+
+class MetadataFilter:
+    """元数据过滤器：用元数据缩小检索范围"""
+    
+    def build_filter(self, entities: dict) -> dict:
+        """
+        根据实体构建过滤条件
+        
+        Args:
+            entities: 实体字典（公司名、年份、文档类型等）
+        
+        Returns:
+            dict: FAISS filter 参数
+        """
+
+
+class Cache:
+    """缓存管理器：缓存检索结果和 LLM 响应"""
+    
+    def get(self, key: str) -> Any:
+        """获取缓存"""
+    
+    def set(self, key: str, value: Any, ttl: int = 3600):
+        """设置缓存（默认 TTL 1 小时）"""
+
+
+class PromptCompressor:
+    """Prompt 压缩器：压缩 prompt，减少 token"""
+    
+    def compress(self, prompt: str, target_tokens: int = 500) -> str:
+        """
+        压缩 prompt
+        
+        Args:
+            prompt: 原始 prompt
+            target_tokens: 目标 token 数
+        
+        Returns:
+            str: 压缩后的 prompt
+        """
+```
+
+### 3.4 Pipeline 接口
 
 ```python
 class RAGPipeline:
@@ -316,28 +419,37 @@ class RAGPipeline:
 - [ ] `parser.py`：PDF 解析（先用 PyPDF2，后续升级 Docling）
 - [ ] `splitter.py`：文档切分
 - [ ] `embedder.py`：embedding 生成
-- [ ] `vectordb.py`：FAISS 向量库
-- [ ] `pipeline.py`：基础流水线（无路由）
+- [ ] `vectordb.py`：FAISS 向量库（含元数据提取）
+- [ ] `retriever.py`：基础向量检索
+- [ ] `generator.py`：基础生成
+- [ ] `pipeline.py`：基础流水线（无路由、无优化）
 - [ ] 测试：用 1 份年报测试端到端
 
-### Phase 2：查询路由（1 天）
+### Phase 2：查询路由 + 预处理（1.5 天）
 - [ ] `router.py`：问题分类（事实/对比/推理/跨文档）
 - [ ] 实体识别（公司名、指标、时间范围）
 - [ ] 问题拆分（对比类拆分为多个子问题）
+- [ ] `query_preprocessor.py`：query 改写/扩展
+- [ ] `metadata_filter.py`：元数据预过滤
 - [ ] 测试：路由准确率（30 条测试集）
 
-### Phase 3：检索优化（1 天）
-- [ ] `retriever.py`：混合检索（BM25 + 向量）
+### Phase 3：检索优化（1.5 天）
+- [ ] `retriever.py` 升级：分层检索（BM25 → 向量 → LLM rerank）
 - [ ] `reranker.py`：LLM rerank
 - [ ] 多知识库并行检索
-- [ ] 测试：对比基础检索 vs 混合检索的准确率
+- [ ] 测试：对比基础检索 vs 分层检索的准确率和耗时
 
-### Phase 4：表格处理（1 天）
+### Phase 4：性能优化（1 天）
+- [ ] `cache.py`：缓存机制（检索结果 + LLM 响应）
+- [ ] `prompt_compressor.py`：prompt 压缩
+- [ ] 测试：缓存命中率、压缩前后 token 对比
+
+### Phase 5：表格处理（1 天）
 - [ ] 升级 `parser.py` 为 Docling
 - [ ] 表格序列化为 LLM 友好格式
 - [ ] 测试：年报中的财务表格问答
 
-### Phase 5：UI 与部署（1 天）
+### Phase 6：UI 与部署（1 天）
 - [ ] Streamlit 页面
 - [ ] CLI 接口
 - [ ] 测试：完整功能测试
@@ -388,13 +500,25 @@ class RAGPipeline:
 | 阶段 | 任务 | 预估时间 |
 |---|---|---|
 | Phase 1 | 基础 RAG | 2 天 |
-| Phase 2 | 查询路由 | 1 天 |
-| Phase 3 | 检索优化 | 1 天 |
-| Phase 4 | 表格处理 | 1 天 |
-| Phase 5 | UI 与部署 | 1 天 |
-| **总计** | | **6 天** |
+| Phase 2 | 查询路由 + 预处理 | 1.5 天 |
+| Phase 3 | 检索优化（分层检索） | 1.5 天 |
+| Phase 4 | 性能优化（缓存 + Prompt 压缩） | 1 天 |
+| Phase 5 | 表格处理（Docling） | 1 天 |
+| Phase 6 | UI 与部署 | 1 天 |
+| **总计** | | **8 天** |
 
-## 十、成功标准
+## 十一、预期优化效果
+
+通过组合使用路由 + 预处理 + 分层检索 + 缓存 + Prompt 压缩：
+
+| 指标 | 预期提升 |
+|---|---|
+| 计算时间 | 减少 60-80% |
+| 检索精度 | 提升 30-50% |
+| LLM 成本 | 减少 50-70% |
+| 重复查询响应 | 减少 90%+（缓存命中） |
+
+## 十二、成功标准
 
 1. **功能完整**：能解析 PDF、检索、生成回答、附带引用
 2. **检索准确**：top-5 命中率 ≥ 80%（30 条测试集）
