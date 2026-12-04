@@ -9,3 +9,9 @@ data/*.pdf
 data/*.faiss
 data/*.index
 *.egg-info/
+
+# 索引产物：可由 `python -m rag_agent index` 随时重建，不进版本库
+data/index.jsonl
+
+# 项目讲解页：对外讲解材料，只留本地，绝不提交
+docs/*.html
