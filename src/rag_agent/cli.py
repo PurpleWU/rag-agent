@@ -129,13 +129,17 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 def load_store(index_path: Path, dim: int, offline: bool) -> VectorStore:
     """
-    【功能】从 jsonl 重建内存向量库
+    【功能】从 jsonl 重建内存向量库（带向量缓存）
     【参数】
       index_path: 索引文件路径
       dim: 向量维度
       offline: True 用本地 HashEmbedder，不调 API
     【返回】VectorStore
     【使用方法】build_pipeline() 内部调用
+    【为什么这样写】每次运行都重新 embed 全部 chunk 太慢：
+      2434 个 chunk 实测要 5 分 23 秒（还烧 API 额度）。
+      所以把向量按 (text hash, dim) 缓存到 data/.embed_cache.json，
+      命中缓存就跳过 API——冷启动从 5 分钟降到秒级。
     """
     if offline:
         from .embedder import HashEmbedder
@@ -143,15 +147,44 @@ def load_store(index_path: Path, dim: int, offline: bool) -> VectorStore:
         embedder = HashEmbedder(dim=dim)
     else:
         embedder = DashScopeEmbedder(dim=dim)
-    store = VectorStore(embed_fn=embedder.embed)
+
+    cache_path = index_path.parent / f".embed_cache_{'offline' if offline else 'api'}_{dim}.json"
+    cache: dict[str, list[float]] = {}
+    if cache_path.exists():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 缓存坏了就当没有，不能拖死主流程
+            cache = {}
+
+    store = VectorStore(embed_fn=lambda t: cache.get(_key(t)) or embedder.embed(t))
     if index_path.exists():
         rows = [
             json.loads(line)
             for line in index_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        store.add([Chunk(text=r["text"], start=r.get("start", 0), metadata=r["metadata"]) for r in rows])
+        chunks = [Chunk(text=r["text"], start=r.get("start", 0), metadata=r["metadata"]) for r in rows]
+
+        # 只算缓存里没有的 chunk，算完写回缓存
+        missing = [c.text for c in chunks if _key(c.text) not in cache]
+        if missing:
+            vecs = embedder.embed_batch(missing)
+            for text, vec in zip(missing, vecs):
+                cache[_key(text)] = list(vec)
+            try:
+                cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            except Exception:  # noqa: BLE001 写缓存失败不影响本次检索
+                pass
+
+        store.add(chunks)
     return store
+
+
+def _key(text: str) -> str:
+    """【功能】向量缓存键：text 的 md5【使用方法】load_store 内部调用"""
+    import hashlib
+
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
 def build_pipeline(args: argparse.Namespace) -> Pipeline:
