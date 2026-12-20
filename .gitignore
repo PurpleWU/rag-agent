@@ -12,6 +12,10 @@ data/*.index
 
 # 索引产物：可由 `python -m rag_agent index` 随时重建，不进版本库
 data/index.jsonl
+data/vectors.npz
+data/current
+data/releases/
+service.env
 # 真实语料由 qframe 导出脚本生成（可随时重建），不进版本库；旧演示语料已移除
 data/pdfs/
 data/.embed_cache_*

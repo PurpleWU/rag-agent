@@ -23,7 +23,8 @@ from __future__ import annotations
 import copy
 from typing import Callable, Iterable, Sequence
 
-from .embedder import cosine
+import numpy as np
+
 from .splitter import Chunk
 
 
@@ -45,7 +46,8 @@ class VectorStore:
         【使用方法】VectorStore(embed_fn=HashEmbedder(dim=64).embed)
         """
         self._embed = embed_fn
-        self._vectors: list[list[float]] = []
+        # 用 float32 矩阵存向量：4543×1024 约 19MB，避免 100MB+ 的 Python float 列表
+        self._matrix: np.ndarray | None = None
         self._chunks: list[Chunk] = []
 
     @property
@@ -61,11 +63,46 @@ class VectorStore:
         【为什么这样写】metadata 必须深拷贝：
           调用方事后修改原 chunk 的 metadata，不应影响已入库的数据
         """
+        new_chunks: list[Chunk] = []
+        new_vecs: list[np.ndarray] = []
         for c in chunks:
-            self._chunks.append(
+            new_chunks.append(
                 Chunk(text=c.text, start=c.start, metadata=copy.deepcopy(c.metadata))
             )
-            self._vectors.append(list(self._embed(c.text)))
+            new_vecs.append(np.asarray(self._embed(c.text), dtype=np.float32))
+        self._append(new_chunks, new_vecs)
+
+    def add_with_vectors(self, chunks: Iterable[Chunk], vectors: np.ndarray) -> None:
+        """
+        【功能】直接注入已算好的向量矩阵（常驻服务从 vectors.npz 加载时用，避免重算/调 API）
+        【参数】
+          chunks: Chunk 可迭代对象（顺序必须与 vectors 行顺序一致）
+          vectors: shape=(n, dim) 的二维数组
+        【为什么这样写】离线预计算的向量要原样复用；同时仍然深拷贝 metadata，
+          保证后面调用方改 chunk 不会污染库内数据
+        """
+        vec = np.asarray(vectors, dtype=np.float32)
+        if vec.ndim != 2:
+            raise ValueError("vectors 必须是二维矩阵")
+        new_chunks = [
+            Chunk(text=c.text, start=c.start, metadata=copy.deepcopy(c.metadata))
+            for c in chunks
+        ]
+        if len(new_chunks) != vec.shape[0]:
+            raise ValueError(f"chunks 数量 {len(new_chunks)} 与向量行数 {vec.shape[0]} 不一致")
+        new_vecs = [vec[i] for i in range(vec.shape[0])]
+        self._append(new_chunks, new_vecs)
+
+    def _append(self, new_chunks: list[Chunk], new_vecs: list[np.ndarray]) -> None:
+        """【功能】把一批 chunk 与向量追加到内存库（内部统一入口）"""
+        if not new_chunks:
+            return
+        self._chunks.extend(new_chunks)
+        arr = np.stack(new_vecs, axis=0).astype(np.float32, copy=False)
+        if self._matrix is None:
+            self._matrix = arr
+        else:
+            self._matrix = np.concatenate([self._matrix, arr], axis=0)
 
     def search(
         self,
@@ -83,21 +120,31 @@ class VectorStore:
         【返回】list[(Chunk, score)]，按 score 降序；空库或 top_k<=0 返回 []
         【使用方法】
           store.search("营收", top_k=5, filter={"company": ["贵州茅台", "宁德时代"]})
-        【为什么这样写】continue 放在算向量之前，是本项目的核心优化：
-          不匹配的 chunk 连余弦都不用算
+        【为什么这样写】先用 filter 选行再做一次矩阵乘法：
+          不匹配的 chunk 连余弦都不用算；内存也从 Python float 列表降到 float32 矩阵
         """
-        if not self._chunks or top_k <= 0:
+        if not self._chunks or self._matrix is None or top_k <= 0:
             return []
 
-        qvec = self._embed(query)
-        scored: list[tuple[Chunk, float]] = []
-        for chunk, vec in zip(self._chunks, self._vectors):
-            if filter and not _matches(chunk.metadata, filter):
-                continue  # 先过滤：不匹配的连向量都不用算
-            scored.append((chunk, cosine(qvec, vec)))
+        qvec = np.asarray(self._embed(query), dtype=np.float32)
+        if filter:
+            idxs = [i for i, c in enumerate(self._chunks) if _matches(c.metadata, filter)]
+            if not idxs:
+                return []
+            mat = self._matrix[idxs]
+            cand_chunks = [self._chunks[i] for i in idxs]
+        else:
+            mat = self._matrix
+            cand_chunks = self._chunks
 
-        scored.sort(key=lambda pair: pair[1], reverse=True)
-        return scored[:top_k]
+        if mat.shape[1] != qvec.shape[0]:
+            raise ValueError(f"向量维度不一致：库 {mat.shape[1]} vs 查询 {qvec.shape[0]}")
+        denom = np.linalg.norm(mat, axis=1) * float(np.linalg.norm(qvec))
+        scores = np.zeros(mat.shape[0], dtype=np.float32)
+        np.divide(mat @ qvec, denom, out=scores, where=denom > 0)
+        # 用 Python sorted 保留稳定排序，分数相同时按入库顺序，结果可复现
+        order = sorted(range(len(cand_chunks)), key=lambda i: float(scores[i]), reverse=True)
+        return [(cand_chunks[i], float(scores[i])) for i in order[:top_k]]
 
     def metadata_values(self, field: str) -> set:
         """

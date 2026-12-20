@@ -102,13 +102,20 @@ class Pipeline:
         self._cache: dict[str, tuple[float, Answer]] = {}
         self._stats = {"faq": 0, "cache": 0, "rag": 0}
 
-    def ask(self, query: str, filter: dict | None = None, entities: dict | None = None) -> Answer:
+    def ask(
+        self,
+        query: str,
+        filter: dict | None = None,
+        entities: dict | None = None,
+        top_k: int | None = None,
+    ) -> Answer:
         """
         【功能】回答一个问题。执行顺序 FAQ → 缓存 → 检索 → 生成，不可调换
         【参数】
           query: 用户问题
           filter: 元数据过滤条件，如 {"company": "贵州茅台"}
           entities: 模板填充所需实体，如 {"company": "比亚迪", "year2": "2024"}
+          top_k: 可选覆盖本次检索条数；不传用实例默认值
         【返回】Answer
         【使用方法】
           pipeline.ask("宁德时代2023年营收", filter={"company": "宁德时代"})
@@ -131,8 +138,8 @@ class Pipeline:
                 extra={"match_type": faq_hit["match_type"]},
             )
 
-        # ② 缓存（key 里含 filter，同问题不同过滤是两个不同查询）
-        key = _cache_key(query, filter)
+        # ② 缓存（key 里含 filter/top_k，同问题不同过滤或条数是不同查询）
+        key = _cache_key(query, filter, top_k)
         cached = self._cache.get(key)
         if cached and time.time() - cached[0] < self.cache_ttl:
             self._stats["cache"] += 1
@@ -147,7 +154,8 @@ class Pipeline:
             )
 
         # ③ 过滤检索 + ④ 生成
-        results = self.store.search(query, top_k=self.top_k, filter=filter)
+        k = top_k if top_k is not None else self.top_k
+        results = self.store.search(query, top_k=k, filter=filter)
         contexts = [c for c, _ in results]
         sources = _dedupe_sources([_source_of(c) for c in contexts])
         answer = self._generate(query, contexts)
@@ -192,14 +200,19 @@ def _ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 1)
 
 
-def _cache_key(query: str, filter: dict | None) -> str:
+def _cache_key(query: str, filter: dict | None, top_k: int | None = None) -> str:
     """
     【功能】生成缓存键
-    【为什么这样写】filter 必须进 key：同一问题配不同过滤条件是两个不同查询；
+    【为什么这样写】filter/top_k 必须进 key：同一问题配不同过滤或条数是不同查询；
       顺序要固定（先排序再序列化），否则 dict 顺序不同会算出两个 key
     【使用方法】内部调用
     """
-    raw = normalize(query) + "|" + repr(sorted((filter or {}).items(), key=lambda kv: kv[0]))
+    raw = (
+        normalize(query)
+        + "|"
+        + repr(sorted((filter or {}).items(), key=lambda kv: kv[0]))
+        + f"|k={top_k if top_k is not None else ''}"
+    )
     return hashlib.md5(raw.encode()).hexdigest()
 
 

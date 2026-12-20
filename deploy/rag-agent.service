@@ -1,0 +1,17 @@
+[Unit]
+Description=rag-agent persistent RAG service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rag-agent
+# service.env 只放 RAG_DATA_DIR / QF_RAG_TOKEN（权限 600）；API Key 由服务启动时读 .env
+EnvironmentFile=/opt/rag-agent/service.env
+Environment=NO_PROXY=*
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/rag-agent/.venv/bin/uvicorn rag_agent.service:app --host 127.0.0.1 --port 8770 --workers 1
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

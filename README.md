@@ -76,8 +76,29 @@ tests/                  78 个用例，覆盖率 90%
 4. **DashScope 私有端点**：`/api/v1` 结尾要替换成 `/compatible-mode/v1`。
 5. **.env 必须 override=True**：否则 shell 里的旧 key 会压过项目配置。
 
+## 常驻服务（推荐生产使用）
+
+多用户场景不要每次提问都起子进程（每个子进程都要解析 100MB JSON 缓存）。常驻服务启动时只加载一次索引与 float32 向量矩阵，qframe 通过内网 HTTP 调用：
+
+```bash
+# 1) 紧凑向量缓存：旧 JSON embedding 缓存 + index.jsonl → vectors.npz（约 19MB）
+python -m rag_agent.vectors from-cache --index data/index.jsonl \
+  --cache data/.embed_cache_api_1024.json --out data/vectors.npz
+
+# 2) 发布不可变版本目录并原子切换 current 软链
+python -m rag_agent.release publish --data-dir data --version 20261220_1900
+
+# 3) 启动服务（仅监听本机；内部 token 必配）
+QF_RAG_TOKEN=your-token uvicorn rag_agent.service:app --host 127.0.0.1 --port 8770 --workers 1
+# 或 systemd：deploy/rag-agent.service
+```
+
+接口：`GET /health`、`POST /ask`（入参 `{question, company?, year?, doc_type?, top_k?}`，返回结构与 `ask --json` 一致）、`GET /stats`（需 `X-Internal-Token`）、`POST /admin/reload`（需 token，加载新 current；新版本缺向量会拒绝且保留旧版本）。
+
+qframe 侧配置 `QF_RAG_URL=http://127.0.0.1:8770`、`QF_RAG_TOKEN=...` 后，`/api/research/ask` 自动走 HTTP；未配置或 `QF_RAG_OFFLINE=1` 时回退子进程，便于本地开发。
+
 ## 已知不足
 
 - 切分器按字符滑窗，未接 PDF 版面结构；表格还没序列化（spec Phase 5 待做）。
-- 向量库是纯内存实现，重启需重建；未接 FAISS 持久化。
+- 向量库常驻进程内存（float32 矩阵约 19MB）；未接 FAISS，语料涨到数万 chunk 时需要换 sqlite-vec/FAISS。
 - FAQ 拦截率尚未在真实问题集上统计，spec 里的 50%–70% 是行业经验值。
