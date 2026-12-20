@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "created_at": "2026-12-20T19:45:59",
+  "created_at": "2026-12-20T20:08:57",
   "qa": {
     "path": "eval/qa_set.jsonl",
-    "cases": 70,
-    "sha256": "ee6771231cb859cd198bf1114952043fea99cac2baf1a170eba4cdab39003116"
+    "cases": 80,
+    "sha256": "7aeba93db09cd5d8a5d191fdb3bb491ce559b4d0585151f165b4dd8f3af16cb0"
   },
   "release": "20261220_1810",
   "config": {
@@ -13,6 +13,7 @@
     "rrf_k": 60,
     "min_score": 0.5,
     "rerank": true,
+    "model_rerank": false,
     "graph_ready": true,
     "map_reduce": false,
     "offline": false,
@@ -24,8 +25,8 @@
     ]
   },
   "summary": {
-    "cases": 70,
-    "positives": 64,
+    "cases": 80,
+    "positives": 74,
     "negatives": 6,
     "ks": [
       1,
@@ -37,7 +38,7 @@
   "metrics": {
     "hit@1": 1.0,
     "mrr@1": 1.0,
-    "recall@1": 1.0,
+    "recall@1": 0.9324,
     "hit@3": 1.0,
     "mrr@3": 1.0,
     "recall@3": 1.0,
@@ -79,6 +80,20 @@
         "hit@5": 1.0,
         "mrr@5": 1.0
       },
+      "compare": {
+        "n": 6,
+        "positives": 6,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "trend": {
+        "n": 4,
+        "positives": 4,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
       "negative": {
         "n": 6,
         "positives": 0,
@@ -88,8 +103,8 @@
     },
     "doc_type": {
       "annual_report": {
-        "n": 32,
-        "positives": 32,
+        "n": 42,
+        "positives": 42,
         "negatives": 0,
         "hit@5": 1.0,
         "mrr@5": 1.0
@@ -132,8 +147,8 @@
         "mrr@5": 1.0
       },
       "沈鼓集团": {
-        "n": 6,
-        "positives": 6,
+        "n": 7,
+        "positives": 7,
         "negatives": 0,
         "hit@5": 1.0,
         "mrr@5": 1.0
@@ -209,8 +224,8 @@
         "mrr@5": 1.0
       },
       "盛合晶微": {
-        "n": 3,
-        "positives": 3,
+        "n": 4,
+        "positives": 4,
         "negatives": 0,
         "hit@5": 1.0,
         "mrr@5": 1.0
@@ -342,8 +357,8 @@
         "mrr@5": 1.0
       },
       "摩尔线程": {
-        "n": 1,
-        "positives": 1,
+        "n": 2,
+        "positives": 2,
         "negatives": 0,
         "hit@5": 1.0,
         "mrr@5": 1.0
@@ -356,6 +371,55 @@
         "mrr@5": 1.0
       },
       "永杉锂业": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "摩尔线程/沈鼓集团": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "摩尔线程/盛合晶微": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "摩尔线程/长鑫科技": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "沈鼓集团/盛合晶微": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "沈鼓集团/长鑫科技": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "盛合晶微/长鑫科技": {
+        "n": 1,
+        "positives": 1,
+        "negatives": 0,
+        "hit@5": 1.0,
+        "mrr@5": 1.0
+      },
+      "长鑫科技": {
         "n": 1,
         "positives": 1,
         "negatives": 0,

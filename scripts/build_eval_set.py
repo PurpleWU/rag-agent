@@ -217,6 +217,84 @@ def build_cases(rows: list[dict]) -> list[dict]:
         })
         added_code += 1
 
+    # 4.6) 跨公司对比：同年同报告类型、两个公司同一指标，期望两个出处都进 top5
+    compare_groups: dict[tuple[str, str], dict[str, dict]] = {}
+    for doc in docs:
+        if doc["doc_type"] != "annual_report":
+            continue
+        for metric_name, _display, _syn in METRICS:
+            if metric_name in doc["metrics"]:
+                compare_groups.setdefault((doc["year"], metric_name), {}).setdefault(
+                    doc["company"], doc
+                )
+    added_compare = 0
+    pair_used: set[tuple[str, str]] = set()
+    for (year, metric_name), comp_map in sorted(compare_groups.items()):
+        if added_compare >= 6:
+            break
+        names = sorted(comp_map)
+        if len(names) < 2:
+            continue
+        # 优先选尚未出现过的公司组合，避免 6 道题全落在同一对概公司上
+        chosen = None
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                key = (names[i], names[j])
+                if key not in pair_used:
+                    chosen = (comp_map[names[i]], comp_map[names[j]], key)
+                    break
+            if chosen:
+                break
+        if chosen is None:
+            continue
+        a, b, key = chosen
+        pair_used.add(key)
+        display = next(m[1] for m in METRICS if m[0] == metric_name)
+        counter += 1
+        cases.append({
+            "id": f"cmp_{counter:04d}",
+            "question": f"对比{a['company']}和{b['company']}{year}年的{display}",
+            "filter": {"year": year, "doc_type": "annual_report"},
+            "expect_files": [a["source"], b["source"]],
+            "must_abstain": False,
+            "segment": {
+                "query_type": "compare",
+                "doc_type": "annual_report",
+                "company": f"{a['company']}/{b['company']}",
+            },
+        })
+        added_compare += 1
+
+    # 4.7) 同公司跨年趋势：同一公司相邻两个年报的同一指标，期望两个出处都进 top5
+    by_company_year: dict[str, dict[str, dict]] = {}
+    for doc in docs:
+        if doc["doc_type"] == "annual_report" and "研发费用" in doc["metrics"]:
+            by_company_year.setdefault(doc["company"], {})[doc["year"]] = doc
+    added_trend = 0
+    for company in sorted(by_company_year, key=lambda c: (-len(by_company_year[c]), c)):
+        if added_trend >= 4:
+            break
+        year_map = by_company_year[company]
+        years = sorted(year_map)
+        if len(years) < 2:
+            continue
+        y1, y2 = years[-2], years[-1]
+        a, b = year_map[y1], year_map[y2]
+        counter += 1
+        cases.append({
+            "id": f"trend_{counter:04d}",
+            "question": f"{company}{y1}年和{y2}年研发费用对比",
+            "filter": {"company": company, "doc_type": "annual_report"},
+            "expect_files": [a["source"], b["source"]],
+            "must_abstain": False,
+            "segment": {
+                "query_type": "trend",
+                "doc_type": "annual_report",
+                "company": company,
+            },
+        })
+        added_trend += 1
+
     # 5) 负例
     negatives = [
         ("不存在公司2025年研发费用是多少？", {"company": "不存在公司"}, "bad_filter"),

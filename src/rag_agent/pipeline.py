@@ -97,6 +97,7 @@ class Pipeline:
         use_rerank: bool = True,
         map_reduce: bool = False,
         map_reduce_min_chunks: int = 8,
+        model_reranker=None,
     ):
         """
         【功能】组装流水线
@@ -132,6 +133,7 @@ class Pipeline:
         self.use_rerank = bool(use_rerank)
         self.map_reduce = bool(map_reduce)
         self.map_reduce_min_chunks = max(2, int(map_reduce_min_chunks))
+        self.model_reranker = model_reranker
         self._cache: dict[str, tuple[float, Answer]] = {}
         self._stats = {"faq": 0, "cache": 0, "rag": 0}
 
@@ -208,9 +210,16 @@ class Pipeline:
         fused_pairs = rrf_fuse(dense, lexical, rrf_k=self.rrf_k, top_k=recall_k)
         results = [(self.store.chunk_at(idx), score) for idx, score in fused_pairs]
         if self.use_rerank:
-            results = rerank(query, results, top_k=k)
-        else:
-            results = results[:k]
+            results = rerank(query, results, top_k=recall_k)
+        # 模型重排（如有）：对融合+确定性重排后的候选重新打分；失败 fail-open 保留原顺序
+        model_reranked = False
+        if self.model_reranker is not None and results:
+            candidates = results[: max(recall_k, k)]
+            reranked = self.model_reranker.rerank(query, candidates)
+            if reranked:
+                results = list(reranked)
+                model_reranked = True
+        results = results[:k]
         return results, {
             "mode": "hybrid",
             "dense_candidates": len(dense),
@@ -220,6 +229,7 @@ class Pipeline:
             "rrf_k": self.rrf_k,
             "recall_k": recall_k,
             "rerank": self.use_rerank,
+            "model_rerank": model_reranked,
             "entity": entity_info or None,
         }
 

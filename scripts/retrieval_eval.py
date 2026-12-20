@@ -116,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sweep-min-score", default="", help="逗号分隔阈值，扫描负例误答率与 Hit/MRR 的取舍")
     ap.add_argument("--no-graph", action="store_true", help="关闭实体图谱解析（消融对比用）")
     ap.add_argument("--no-rerank", action="store_true", help="关闭强词项重排（消融对比用）")
+    ap.add_argument("--no-model-rerank", action="store_true", help="关闭模型重排（gte-rerank，消融对比用）")
     ap.add_argument("--json", default="", help="把完整报告（含明细）写入该路径")
     ap.add_argument("--update-baseline", default="", help="把本次摘要写入基线 JSON")
     ap.add_argument("--baseline", default="", help="与基线 JSON 对比")
@@ -151,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             min_score=args.min_score,
             use_graph=not args.no_graph,
             use_rerank=not args.no_rerank,
+            use_model_rerank=not args.no_model_rerank,
         )
         pipeline = rt.pipeline
         # 评估/阈值扫描时同一批问题会重复检索，缓存查询向量避免重复调 embedding API
@@ -192,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
             "rrf_k": rt.rrf_k,
             "min_score": rt.min_score,
             "rerank": rt.rerank,
+            "model_rerank": rt.model_rerank,
             "graph_ready": rt.graph_ready,
             "map_reduce": rt.map_reduce,
             "offline": args.offline,

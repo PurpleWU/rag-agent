@@ -31,6 +31,7 @@ from .embedder import CosineEmbedSim, DashScopeEmbedder, HashEmbedder
 from .faq import FAQChecker, normalize
 from .generator import QwenGenerator
 from .graph import GRAPH_SIDECAR_NAME, EntityGraph
+from .rerank import DashScopeReranker
 from .pipeline import Answer, Pipeline
 from .splitter import Chunk
 from .vectordb import VectorStore
@@ -155,6 +156,7 @@ class RagRuntime:
     graph_companies: int = 0
     graph_codes: int = 0
     rerank: bool = False
+    model_rerank: bool = False
     map_reduce: bool = False
 
     def ask(self, question: str, filter: dict | None = None, top_k: int | None = None) -> Answer:
@@ -177,6 +179,7 @@ class RagRuntime:
             "recall_k": self.recall_k,
             "rrf_k": self.rrf_k,
             "rerank": self.rerank,
+            "model_rerank": self.model_rerank,
             "graph_ready": self.graph_ready,
             "graph_companies": self.graph_companies,
             "graph_codes": self.graph_codes,
@@ -211,6 +214,8 @@ def build_runtime(
     use_rerank: bool | None = None,
     map_reduce: bool | None = None,
     map_reduce_min_chunks: int | None = None,
+    use_model_rerank: bool | None = None,
+    model_reranker=None,
 ) -> RagRuntime:
     """
     【功能】加载一个 release 目录，构建可直接服务的 RagRuntime
@@ -296,6 +301,11 @@ def build_runtime(
     entity_graph = None
     if use_graph:
         entity_graph = graph if graph is not None else load_or_build_graph(rel, rows)
+    if use_model_rerank is None:
+        use_model_rerank = _env_bool("RAG_MODEL_RERANK", True)
+    reranker = None
+    if use_model_rerank and not offline:
+        reranker = model_reranker if model_reranker is not None else DashScopeReranker.from_env()
 
     pipeline = Pipeline(
         store=store, faq=faq, generate_fn=generator, top_k=top_k,
@@ -303,6 +313,7 @@ def build_runtime(
         recall_k=max(1, recall_k), rrf_k=max(1, rrf_k), min_score=float(min_score),
         graph=entity_graph, use_rerank=bool(use_rerank),
         map_reduce=bool(map_reduce), map_reduce_min_chunks=int(map_reduce_min_chunks),
+        model_reranker=reranker,
     )
     manifest = _read_manifest(rel)
     docs = manifest.get("total_docs") or manifest.get("docs")
@@ -328,5 +339,6 @@ def build_runtime(
         graph_companies=len(entity_graph.companies) if entity_graph else 0,
         graph_codes=len(entity_graph.codes) if entity_graph else 0,
         rerank=bool(use_rerank),
+        model_rerank=reranker is not None,
         map_reduce=bool(map_reduce),
     )

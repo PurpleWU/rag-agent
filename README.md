@@ -117,11 +117,12 @@ export LANGSMITH_CAPTURE_TEXT=0        # 可选：只报元数据，不报问题
   1. **实体图谱解析**：查询里出现证券代码（如 `sz002142`）或恰好提到 1 家公司且未显式传 `company` 过滤时，自动补上公司过滤；多公司对比问题不收窄（`RAG_GRAPH=1`，默认开启）。
   2. **双路召回**：向量路 + BM25 路各粗召回 `RAG_RECALL_K`（默认 20）条，向量候选先经 `RAG_MIN_SCORE` 阈值过滤。
   3. **RRF 融合**（`RAG_RRF_K=60`），再做强词项确定性重排（证券代码/小数/年份命中加分，`RAG_RERANK=1` 默认开启）后取 `top_k`。
-  4. 无结果直接返回低置信拒答，不调用 LLM。
+  4. 可选**模型重排**（`DashScopeReranker`）：设置 `RAG_RERANK_MODEL=gte-rerank` 且有可用 Key 时，对融合候选调用 DashScope 官方 rerank 接口重新打分；失败/超时自动 fail-open 回退确定性排序，并进入冷却期（`RAG_RERANK_COOLDOWN` 默认 300s）避免重复失败调用。默认关闭（部分私有 MaaS Key 无官方 rerank 权限，实测返回 403），需确认账号开通后再启用；可用 `RAG_RERANK_BASE_URL` 覆盖服务地址。
+  5. 无结果直接返回低置信拒答，不调用 LLM。
 - **回答后置校验**（`verifier.py`）：引用编号越界、数字无法在上下文溯源（覆盖率 < 50%）、投资建议表述 → 过滤违规句并降级为 `confidence=low`；校验结果写入 `extra.verification` 与 LangSmith metadata。
 - **map-reduce 可选路径**（默认关闭，`RAG_MAP_REDUCE=1` 且上下文 ≥ `RAG_MAP_REDUCE_MIN_CHUNKS` 默认 8 时触发）：每 3 个 chunk 为一组抽取事实，再汇总作答，规避长上下文 Lost in the Middle。
-- 环境变量：`RAG_HYBRID`、`RAG_RECALL_K`、`RAG_RRF_K`、`RAG_MIN_SCORE`（校准建议 0.5）、`RAG_GRAPH`、`RAG_RERANK`、`RAG_MAP_REDUCE`、`RAG_MAP_REDUCE_MIN_CHUNKS`、`RAG_LLM_TIMEOUT`（默认 45s）、`RAG_EMBED_TIMEOUT`（默认 20s）。
-- `GET /health` 返回 `hybrid`、`bm25_ready`、`min_score`、`rerank`、`graph_ready`、`graph_codes`、`map_reduce` 等；`POST /ask` 的 `extra.retrieval` 记录 `mode/dense_candidates/lexical_candidates/fused/entity/rerank/map_reduce`。
+- 环境变量：`RAG_HYBRID`、`RAG_RECALL_K`、`RAG_RRF_K`、`RAG_MIN_SCORE`（校准建议 0.5）、`RAG_GRAPH`、`RAG_RERANK`、`RAG_MODEL_RERANK`、`RAG_RERANK_MODEL`、`RAG_RERANK_TIMEOUT`、`RAG_MAP_REDUCE`、`RAG_MAP_REDUCE_MIN_CHUNKS`、`RAG_LLM_TIMEOUT`（默认 45s）、`RAG_EMBED_TIMEOUT`（默认 20s）。
+- `GET /health` 返回 `hybrid`、`bm25_ready`、`min_score`、`rerank`、`model_rerank`、`graph_ready`、`graph_codes`、`map_reduce` 等；`POST /ask` 的 `extra.retrieval` 记录 `mode/dense_candidates/lexical_candidates/fused/entity/rerank/model_rerank/map_reduce`。
 
 ### 检索评估（Hit@k / MRR / 负例）与回测
 
@@ -135,21 +136,23 @@ export LANGSMITH_CAPTURE_TEXT=0        # 可选：只报元数据，不报问题
 bash scripts/eval_gate.sh
 # 阈值扫描（只嵌入一次查询，依次评估多个 min_score）
 .venv/bin/python scripts/retrieval_eval.py --mode hybrid --sweep-min-score 0,0.3,0.4,0.5
-# 消融对比：--no-graph / --no-rerank / --mode dense
+# 消融对比：--no-graph / --no-rerank / --no-model-rerank / --mode dense
 ```
 
-回测结果（70 条，release `20261220_1810`，min_score=0.5）：
+回测结果（80 条：事实 42 / 同义改写 12 / 无过滤 5 / 代码 5 / 跨公司对比 6 / 跨年趋势 4 / 负例 6；release `20261220_1810`，min_score=0.5）：
 
-| 配置 | Hit@1 | Hit@5 | MRR@5 | 负例误答率 | code_lookup Hit@5 |
+| 配置 | Hit@1 | Hit@5 | MRR@5 | Recall@1 | 负例误答率 |
 |---|---|---|---|---|---|
-| dense | 0.9219 | 0.9375 | 0.9271 | 0 | 0.20 |
-| hybrid（无图谱、无重排） | 0.9375 | 0.9844 | 0.9563 | 0 | 0.80 |
-| **hybrid + 图谱 + 重排（基线）** | **1.0000** | **1.0000** | **1.0000** | **0** | **1.00** |
+| dense | 0.9219 | 0.9375 | 0.9271 | 0.9324 | 0 |
+| hybrid（无图谱、无重排） | 0.9375 | 0.9844 | 0.9563 | 0.9460 | 0 |
+| **hybrid + 图谱 + 重排（基线）** | **1.0000** | **1.0000** | **1.0000** | **0.9324** | **0** |
+
+跨公司对比 6 题（同报告期两家公司同一指标、期望两个出处都进 top5）与跨年趋势 4 题 Hit@5 均为 1.0。
 
 ## 已知不足
 
 - 切分器按字符滑窗，未接 PDF 版面结构；表格还没序列化（spec Phase 5 待做）。
 - 向量库常驻进程内存（float32 矩阵约 19MB）；未接 FAISS，语料涨到数万 chunk 时需要换 sqlite-vec/FAISS。
-- 评估集由规则从当前语料生成，可能存在“题目与语料分布一致”的偏乐观偏差；后续应补真实用户问题与人工标注，并扩充跨公司比较/聚合类题型。
-- 尚未接模型 reranker（DashScope gte-rerank）；当前是强词项确定性重排，对语义排序的改善有限。
+- 评估集由规则从当前语料生成，可能存在“题目与语料分布一致”的偏乐观偏差；后续应补真实用户问题与人工标注。
+- 模型重排已实现但默认关闭：当前账号的 MaaS Key 调官方 gte-rerank 返回 403，需要开通权限后设置 `RAG_RERANK_MODEL=gte-rerank` 启用（已做验证：真实调用失败时自动 fail-open 回退，不影响问答）。
 - FAQ 拦截率尚未在真实问题集上统计，spec 里的 50%–70% 是行业经验值。

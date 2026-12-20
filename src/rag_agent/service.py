@@ -19,6 +19,8 @@
             RAG_HYBRID（默认 1）/ RAG_RECALL_K（默认 20）/ RAG_RRF_K（默认 60）
             RAG_MIN_SCORE（默认 0，向量路最低余弦分阈值）
             RAG_GRAPH（默认 1）/ RAG_RERANK（默认 1）/ RAG_MAP_REDUCE（默认 0）
+            RAG_MODEL_RERANK（默认 1，有 DASHSCOPE_API_KEY 时启用 gte-rerank）
+            RAG_RERANK_MODEL（默认 gte-rerank，off 可禁用）
 """
 
 from __future__ import annotations
