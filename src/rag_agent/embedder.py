@@ -114,9 +114,25 @@ class DashScopeEmbedder:
         )
         if not api_key:
             raise ValueError("缺少 DASHSCOPE_API_KEY")
-        self._client = OpenAI(
-            api_key=api_key, base_url=base_url.replace("/api/v1", "/compatible-mode/v1")
-        )
+        try:
+            timeout = max(5.0, float(os.getenv("RAG_EMBED_TIMEOUT", "20")))
+        except ValueError:
+            timeout = 20.0
+        try:
+            max_retries = max(0, int(os.getenv("RAG_EMBED_MAX_RETRIES", "1")))
+        except ValueError:
+            max_retries = 1
+        try:
+            self._client = OpenAI(
+                api_key=api_key,
+                base_url=base_url.replace("/api/v1", "/compatible-mode/v1"),
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+        except TypeError:  # 兼容测试/旧版注入的 OpenAI 包装器不接受 timeout 参数
+            self._client = OpenAI(
+                api_key=api_key, base_url=base_url.replace("/api/v1", "/compatible-mode/v1")
+            )
 
     def embed(self, text: str) -> list[float]:
         """【功能】单条文本转向量，内部走 embed_batch"""

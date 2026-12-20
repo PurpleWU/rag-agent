@@ -43,6 +43,10 @@ def test_build_runtime_offline_and_ask(tmp_path):
     assert info["version"] == "v1"
     assert info["chunks"] == 2 and info["docs"] == 2
     assert info["vectors_ready"] is True
+    assert info["hybrid"] is True and info["bm25_ready"] is True
+    assert info["bm25_docs"] == 2
+    assert info["graph_ready"] is True and info["graph_companies"] == 2
+    assert info["rerank"] is True
 
     ans = rt.ask("三花智控研发费用", filter={"company": "三花智控"}, top_k=1)
     assert ans.source == "rag"

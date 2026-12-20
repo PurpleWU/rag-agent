@@ -6,8 +6,8 @@
 【功能】
   - publish_release(): 从 data 根目录读取 index.jsonl/vectors.npz→校验→复制→写 manifest→切 current
   - CLI: python -m rag_agent.release publish --data-dir data [--version 20261220_1800]
-【口径】只复制运行时需要的东西（index.jsonl / vectors.npz / manifest.json / faq.jsonl 可选），
-  文档 pdfs 只在构建阶段用；缺向量/维度不一致会直接拒绝发布。
+【口径】只复制运行时需要的东西（index.jsonl / vectors.npz / bm25.json.gz /
+  manifest.json / faq.jsonl 可选），文档 pdfs 只在构建阶段用；缺向量/维度不一致会直接拒绝发布。
 """
 
 from __future__ import annotations
@@ -19,7 +19,10 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from .vectors import validate_vectors
+from .bm25 import SIDECAR_NAME as BM25_SIDECAR_NAME
+from .bm25 import BM25Index
+from .graph import GRAPH_SIDECAR_NAME, EntityGraph
+from .vectors import read_index_rows, validate_vectors
 
 
 def _read_json(path: Path) -> dict:
@@ -69,6 +72,15 @@ def publish_release(data_dir: str | Path, version: str | None = None) -> dict:
         if (base / "faq.jsonl").exists():
             shutil.copy2(base / "faq.jsonl", tmp / "faq.jsonl")
 
+        # 混合检索所需的 BM25 sidecar：随版本一起生成，运行时不再重复建
+        index_rows = read_index_rows(index_path)
+        bm25_idx = BM25Index.from_rows(index_rows)
+        bm25_idx.save(tmp / BM25_SIDECAR_NAME)
+        bm25_info = bm25_idx.info()
+        graph = EntityGraph.from_rows(index_rows)
+        graph.save(tmp / GRAPH_SIDECAR_NAME)
+        graph_info = graph.info()
+
         src_manifest = (
             _read_json(base / "_manifest.json")
             or _read_json(base / "manifest.json")
@@ -98,6 +110,16 @@ def publish_release(data_dir: str | Path, version: str | None = None) -> dict:
             "dim": check["dims"][0] if check["dims"] else 0,
             "total_docs": total_docs,
             "companies": src_manifest.get("companies"),
+            "bm25": {
+                "file": BM25_SIDECAR_NAME,
+                "docs": bm25_info["n_docs"],
+                "terms": bm25_info["terms"],
+                "tokenizer": bm25_info["tokenizer"],
+            },
+            "graph": {
+                "file": GRAPH_SIDECAR_NAME,
+                **graph_info,
+            },
         }
         (tmp / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"

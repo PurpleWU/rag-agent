@@ -25,9 +25,13 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from . import observability as obs
+from .bm25 import BM25Index
 from .faq import FAQChecker, normalize
+from .graph import EntityGraph
+from .rerank import rerank
 from .splitter import Chunk
 from .vectordb import VectorStore
+from .verifier import strip_advice, verify_answer
 
 
 @dataclass
@@ -83,6 +87,16 @@ class Pipeline:
         generate_fn: Callable[[str, Sequence[Chunk]], str],
         top_k: int = 5,
         cache_ttl: int = 3600,
+        *,
+        bm25: BM25Index | None = None,
+        use_hybrid: bool = True,
+        recall_k: int = 20,
+        rrf_k: int = 60,
+        min_score: float = 0.0,
+        graph: EntityGraph | None = None,
+        use_rerank: bool = True,
+        map_reduce: bool = False,
+        map_reduce_min_chunks: int = 8,
     ):
         """
         【功能】组装流水线
@@ -92,16 +106,122 @@ class Pipeline:
           generate_fn: (query, contexts) -> answer，生产用 QwenGenerator
           top_k: 检索返回条数
           cache_ttl: 缓存有效期（秒），默认 1 小时
+          bm25: 可选 BM25 稀疏索引；与 use_hybrid 同时成立时启用混合召回
+          recall_k: 混合召回时每路粗召回条数（默认 20），最终仍截断到 top_k
+          rrf_k: RRF 融合常数（默认 60）
+          min_score: 向量路最低余弦分阈值；<=0 表示不过滤（阈值校准前保持关闭）
+          graph: 轻量实体图谱（代码/公司名解析过滤条件）
+          use_rerank: 是否在召回后做强词项确定性重排
+          map_reduce: 上下文很多时是否启用 map-reduce 生成
+          map_reduce_min_chunks: 触发 map-reduce 的最少上下文条数
         【使用方法】
           Pipeline(store=store, faq=checker, generate_fn=QwenGenerator())
+          Pipeline(store=store, faq=checker, generate_fn=QwenGenerator(), bm25=idx)
         """
         self.store = store
         self.faq = faq
         self._generate = generate_fn
         self.top_k = top_k
         self.cache_ttl = cache_ttl
+        self.bm25 = bm25
+        self.use_hybrid = bool(use_hybrid and bm25 is not None)
+        self.recall_k = max(1, int(recall_k))
+        self.rrf_k = max(1, int(rrf_k))
+        self.min_score = float(min_score)
+        self.graph = graph
+        self.use_rerank = bool(use_rerank)
+        self.map_reduce = bool(map_reduce)
+        self.map_reduce_min_chunks = max(2, int(map_reduce_min_chunks))
         self._cache: dict[str, tuple[float, Answer]] = {}
         self._stats = {"faq": 0, "cache": 0, "rag": 0}
+
+    def retrieve(
+        self,
+        query: str,
+        filter: dict | None = None,
+        top_k: int | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        """【功能】只做检索（不经过 FAQ/缓存/生成），供评估与上游复用"""
+        results, _ = self.retrieve_detail(query, filter=filter, top_k=top_k)
+        return results
+
+    def retrieve_detail(
+        self,
+        query: str,
+        filter: dict | None = None,
+        top_k: int | None = None,
+    ) -> tuple[list[tuple[Chunk, float]], dict]:
+        """
+        【功能】检索并返回诊断信息
+        【返回】(results, info)
+          results: list[(Chunk, score)]，混合模式下 score 为 RRF 融合分
+          info: mode / dense_candidates / lexical_candidates / fused / min_score 等
+        【为什么这样写】把“纯检索”从 Pipeline.ask 中拆出来：
+          评估脚本能绕开 FAQ/缓存/生成直接量 Hit@k/MRR，同时与线上检索保持同一路径
+        """
+        k = self.top_k if top_k is None else int(top_k)
+        if k <= 0:
+            return [], {"mode": "hybrid" if self.use_hybrid else "dense", "fused": 0}
+
+        # 轻量图谱解析：查询含代码/单一公司名且未显式指定公司时，补公司过滤
+        effective_filter = filter
+        entity_info: dict = {}
+        if self.graph is not None:
+            effective_filter, entity_info = self.graph.resolve_query(query, filter)
+
+        if not self.use_hybrid or self.bm25 is None:
+            dense = self.store.search_with_index(query, top_k=max(k, 1), filter=effective_filter)
+            if self.min_score > 0:
+                dense = [d for d in dense if d[2] >= self.min_score]
+            results = [(chunk, score) for _, chunk, score in dense[:k]]
+            if self.use_rerank:
+                results = rerank(query, results, top_k=k)
+            return results, {
+                "mode": "dense",
+                "dense_candidates": len(dense),
+                "lexical_candidates": 0,
+                "fused": len(results),
+                "min_score": self.min_score,
+                "rerank": self.use_rerank,
+                "entity": entity_info or None,
+            }
+
+        allowed = self.store.filter_indices(effective_filter)
+        if allowed is not None and not allowed:
+            return [], {
+                "mode": "hybrid",
+                "dense_candidates": 0,
+                "lexical_candidates": 0,
+                "fused": 0,
+                "min_score": self.min_score,
+                "rrf_k": self.rrf_k,
+                "recall_k": max(k, self.recall_k),
+                "rerank": self.use_rerank,
+                "entity": entity_info or None,
+            }
+
+        recall_k = max(k, self.recall_k)
+        dense = self.store.search_with_index(query, top_k=recall_k, filter=effective_filter)
+        if self.min_score > 0:
+            dense = [d for d in dense if d[2] >= self.min_score]
+        lexical = self.bm25.search(query, top_k=recall_k, allowed=allowed)
+        fused_pairs = rrf_fuse(dense, lexical, rrf_k=self.rrf_k, top_k=recall_k)
+        results = [(self.store.chunk_at(idx), score) for idx, score in fused_pairs]
+        if self.use_rerank:
+            results = rerank(query, results, top_k=k)
+        else:
+            results = results[:k]
+        return results, {
+            "mode": "hybrid",
+            "dense_candidates": len(dense),
+            "lexical_candidates": len(lexical),
+            "fused": len(results),
+            "min_score": self.min_score,
+            "rrf_k": self.rrf_k,
+            "recall_k": recall_k,
+            "rerank": self.use_rerank,
+            "entity": entity_info or None,
+        }
 
     def ask(
         self,
@@ -161,30 +281,52 @@ class Pipeline:
                     source="cache",
                     confidence=prev.confidence,
                     elapsed_ms=_ms(started),
+                    extra=dict(prev.extra or {}),
                 )
                 span.update(outputs={"answer": ans.answer, "source": "cache",
                                      "sources": ans.sources},
                             metadata={"path": "cache", "confidence": ans.confidence})
                 return ans
 
-            # ③ 过滤检索 + ④ 生成
+            # ③ 过滤检索（混合召回/阈值） + ④ 生成
             k = top_k if top_k is not None else self.top_k
             with obs.observe(
                 "rag.retrieve", run_type="retriever",
                 inputs={"query": query, "top_k": k, "filter": filter},
                 tags=["rag"],
             ) as rspan:
-                results = self.store.search(query, top_k=k, filter=filter)
+                results, rinfo = self.retrieve_detail(query, filter=filter, top_k=k)
                 contexts = [c for c, _ in results]
                 sources = _dedupe_sources([_source_of(c) for c in contexts])
                 rspan.update(outputs={"chunks": len(contexts),
-                                      "sources": [s.get("file") for s in sources[:8]]},
-                             metadata={"chunks": len(contexts)})
-            answer = self._generate(query, contexts)
-
-            confidence = "high" if contexts else "low"  # 没检索到就必须降级标注
-            if not contexts:
-                answer = answer or "资料不足，未在知识库中找到依据。"
+                                      "sources": [s.get("file") for s in sources[:8]],
+                                      "retrieval": rinfo},
+                             metadata={"chunks": len(contexts), **rinfo})
+            verification: dict = {}
+            used_map_reduce = False
+            if contexts:
+                if (
+                    self.map_reduce
+                    and len(contexts) >= self.map_reduce_min_chunks
+                    and hasattr(self._generate, "generate_map_reduce")
+                ):
+                    answer = self._generate.generate_map_reduce(query, contexts)
+                    used_map_reduce = True
+                else:
+                    answer = self._generate(query, contexts)
+                answer, advice_hits = strip_advice(answer)
+                verdict = verify_answer(answer, contexts)
+                if advice_hits:
+                    verdict["advice_filtered"] = advice_hits
+                    verdict["ok"] = False
+                    if "investment_advice" not in verdict["issues"]:
+                        verdict["issues"].append("investment_advice")
+                verification = verdict
+                confidence = "high" if verdict["ok"] else "low"
+            else:
+                # 没检索到（或全部低于阈值）不调 LLM，直接降级拒答
+                answer = "资料不足，未在知识库中找到依据。"
+                confidence = "low"
 
             result = Answer(
                 answer=answer,
@@ -193,13 +335,18 @@ class Pipeline:
                 source="rag",
                 confidence=confidence,
                 elapsed_ms=_ms(started),
+                extra={"retrieval": {**rinfo, "map_reduce": used_map_reduce},
+                       "verification": verification},
             )
             self._cache[key] = (time.time(), result)
             self._stats["rag"] += 1
             span.update(outputs={"answer": answer, "source": "rag",
                                  "confidence": confidence, "sources": sources},
                         metadata={"path": "rag", "confidence": confidence,
-                                  "chunks": len(contexts)})
+                                  "chunks": len(contexts),
+                                  "verification_ok": bool(verification.get("ok", True)),
+                                  "verification_issues": verification.get("issues") or [],
+                                  **rinfo})
             return result
 
     def stats(self) -> dict:
@@ -224,6 +371,36 @@ class Pipeline:
 def _ms(started: float) -> float:
     """【功能】从 perf_counter 起点算到现在的毫秒数【使用方法】内部调用"""
     return round((time.perf_counter() - started) * 1000, 1)
+
+
+def rrf_fuse(
+    dense_results: Sequence[tuple[int, Chunk, float]],
+    lexical_results: Sequence[tuple[int, float]],
+    *,
+    rrf_k: int = 60,
+    top_k: int | None = None,
+) -> list[tuple[int, float]]:
+    """
+    【功能】Reciprocal Rank Fusion：把向量召回与 BM25 召回按排名融合
+    【参数】
+      dense_results: [(idx, Chunk, dense_score)]（按 dense_score 降序）
+      lexical_results: [(idx, bm25_score)]（按 bm25_score 降序）
+      rrf_k: 融合常数，通常 60；越大两路排名差异影响越小
+      top_k: 截断条数
+    【返回】[(idx, rrf_score)]，按 rrf_score 降序；同分按下标升序，保证可复现
+    【为什么用 RRF】向量余弦分与 BM25 分尺度完全不同，RRF 只看排名，
+      无需归一化或调权重，是混合检索最稳的默认融合方式
+    """
+    kk = max(1, int(rrf_k))
+    scores: dict[int, float] = {}
+    for rank, item in enumerate(dense_results, 1):
+        idx = int(item[0])
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (kk + rank)
+    for rank, item in enumerate(lexical_results, 1):
+        idx = int(item[0])
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (kk + rank)
+    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ordered[:top_k] if top_k is not None else ordered
 
 
 def _cache_key(query: str, filter: dict | None, top_k: int | None = None) -> str:

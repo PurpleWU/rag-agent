@@ -13,6 +13,7 @@ data/*.index
 # 索引产物：可由 `python -m rag_agent index` 随时重建，不进版本库
 data/index.jsonl
 data/vectors.npz
+data/bm25.json.gz
 data/current
 data/releases/
 service.env

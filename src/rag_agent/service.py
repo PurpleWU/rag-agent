@@ -16,6 +16,9 @@
   uvicorn rag_agent.service:app --host 127.0.0.1 --port 8770 --workers 1
   环境变量：RAG_DATA_DIR / QF_RAG_TOKEN / RAG_MAX_CONCURRENCY / RAG_ASK_TIMEOUT
             RAG_CACHE_TTL / RAG_CACHE_SIZE / QF_RAG_OFFLINE
+            RAG_HYBRID（默认 1）/ RAG_RECALL_K（默认 20）/ RAG_RRF_K（默认 60）
+            RAG_MIN_SCORE（默认 0，向量路最低余弦分阈值）
+            RAG_GRAPH（默认 1）/ RAG_RERANK（默认 1）/ RAG_MAP_REDUCE（默认 0）
 """
 
 from __future__ import annotations
@@ -101,6 +104,7 @@ def _trace_payload(payload: dict) -> dict:
         "confidence": payload.get("confidence"),
         "elapsed_ms": payload.get("elapsed_ms"),
         "sources": (payload.get("sources") or [])[:8],
+        "retrieval": (payload.get("extra") or {}).get("retrieval"),
     }
 
 
@@ -181,8 +185,8 @@ def create_app(
         rt: RagRuntime = app.state.runtime
         started = time.perf_counter()
         key = _cache_key(q, company, year, doc_type, req.top_k)
-        ttl = float(os.environ.get("RAG_CACHE_TTL", "600"))
-        max_size = int(os.environ.get("RAG_CACHE_SIZE", "200"))
+        ttl = max(1.0, float(os.environ.get("RAG_CACHE_TTL", "600")))
+        max_size = max(1, int(os.environ.get("RAG_CACHE_SIZE", "200")))
         now = time.time()
 
         with obs.observe(

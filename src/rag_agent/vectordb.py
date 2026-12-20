@@ -7,6 +7,8 @@
 【功能】
   - VectorStore.add(): chunk 入库，同时算出向量与深拷贝元数据
   - VectorStore.search(): 先按 filter 缩小候选集，再算余弦并排序取 top_k
+  - VectorStore.search_with_index(): 同 search，但同时返回库内下标，供混合召回与 BM25 融合
+  - VectorStore.filter_indices(): 返回满足元数据过滤的下标集合
   - VectorStore.metadata_values(): 列出某字段的全部取值，供构建过滤下拉选项
 【使用方法】
   from rag_agent.vectordb import VectorStore
@@ -54,6 +56,20 @@ class VectorStore:
     def size(self) -> int:
         """【功能】当前库内 chunk 数量，日志与测试断言常用"""
         return len(self._chunks)
+
+    def chunk_at(self, index: int) -> Chunk:
+        """【功能】按库内下标取 chunk（混合召回按 index 融合后需要回查原文）"""
+        return self._chunks[index]
+
+    def filter_indices(self, filter: dict | None) -> set[int] | None:
+        """
+        【功能】返回满足元数据过滤条件的 chunk 下标集合
+        【返回】filter 为空时返回 None（表示不过滤，避免复制全量下标集合）
+        【为什么这样写】混合召回里 BM25 与向量必须用同一套过滤语义（AND/OR）
+        """
+        if not filter:
+            return None
+        return {i for i, c in enumerate(self._chunks) if _matches(c.metadata, filter)}
 
     def add(self, chunks: Iterable[Chunk]) -> None:
         """
@@ -123,17 +139,35 @@ class VectorStore:
         【为什么这样写】先用 filter 选行再做一次矩阵乘法：
           不匹配的 chunk 连余弦都不用算；内存也从 Python float 列表降到 float32 矩阵
         """
+        indexed = self.search_with_index(query, top_k=top_k, filter=filter)
+        return [(chunk, score) for _, chunk, score in indexed]
+
+    def search_with_index(
+        self,
+        query: str,
+        top_k: int = 20,
+        filter: dict | None = None,
+    ) -> list[tuple[int, Chunk, float]]:
+        """
+        【功能】同 search，但额外返回 chunk 在库内的全局下标
+        【返回】list[(idx, Chunk, score)]，按 score 降序
+        【为什么这样写】混合召回要把向量结果与 BM25 结果按同一下标做 RRF 融合；
+          BM25 的下标与入库顺序（index.jsonl 行序）一一对应
+        """
         if not self._chunks or self._matrix is None or top_k <= 0:
             return []
 
+        idxs = self.filter_indices(filter)
+        if idxs is not None and not idxs:
+            return []
+
         qvec = np.asarray(self._embed(query), dtype=np.float32)
-        if filter:
-            idxs = [i for i, c in enumerate(self._chunks) if _matches(c.metadata, filter)]
-            if not idxs:
-                return []
-            mat = self._matrix[idxs]
-            cand_chunks = [self._chunks[i] for i in idxs]
+        if idxs is not None:
+            cand_indices = sorted(idxs)
+            mat = self._matrix[cand_indices]
+            cand_chunks = [self._chunks[i] for i in cand_indices]
         else:
+            cand_indices = None
             mat = self._matrix
             cand_chunks = self._chunks
 
@@ -144,7 +178,11 @@ class VectorStore:
         np.divide(mat @ qvec, denom, out=scores, where=denom > 0)
         # 用 Python sorted 保留稳定排序，分数相同时按入库顺序，结果可复现
         order = sorted(range(len(cand_chunks)), key=lambda i: float(scores[i]), reverse=True)
-        return [(cand_chunks[i], float(scores[i])) for i in order[:top_k]]
+        out: list[tuple[int, Chunk, float]] = []
+        for i in order[:top_k]:
+            global_idx = cand_indices[i] if cand_indices is not None else i
+            out.append((global_idx, cand_chunks[i], float(scores[i])))
+        return out
 
     def metadata_values(self, field: str) -> set:
         """

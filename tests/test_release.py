@@ -30,6 +30,12 @@ def test_publish_creates_release_and_switches_current(tmp_path):
     release_manifest = json.loads((base / "releases" / "v1" / "manifest.json").read_text(encoding="utf-8"))
     assert release_manifest["version"] == "v1"
     assert (base / "releases" / "v1" / "faq.jsonl").exists()
+    # BM25 sidecar 随 release 生成并写入 manifest
+    assert (base / "releases" / "v1" / "bm25.json.gz").exists()
+    assert release_manifest["bm25"]["docs"] == 1
+    assert m["bm25"]["tokenizer"] == "cjk_bigram_v1"
+    assert (base / "releases" / "v1" / "graph.json.gz").exists()
+    assert release_manifest["graph"]["companies"] == 0  # 测试行没有 company 元数据
 
 
 def test_publish_rejects_missing_vectors_and_keeps_old_current(tmp_path):

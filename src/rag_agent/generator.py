@@ -98,11 +98,56 @@ class QwenGenerator:
         if not api_key:
             raise ValueError("缺少 DASHSCOPE_API_KEY，无法生成回答")
 
-        self._client = OpenAI(
-            api_key=api_key, base_url=base_url.replace("/api/v1", "/compatible-mode/v1")
-        )
+        # 显式超时/重试：避免上游慢时线程长时间挂起（服务层另有总超时）
+        try:
+            timeout = max(5.0, float(os.getenv("RAG_LLM_TIMEOUT", "45")))
+        except ValueError:
+            timeout = 45.0
+        try:
+            max_retries = max(0, int(os.getenv("RAG_LLM_MAX_RETRIES", "1")))
+        except ValueError:
+            max_retries = 1
+        try:
+            self._client = OpenAI(
+                api_key=api_key,
+                base_url=base_url.replace("/api/v1", "/compatible-mode/v1"),
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+        except TypeError:  # 兼容测试/旧版注入的 OpenAI 包装器不接受 timeout 参数
+            self._client = OpenAI(
+                api_key=api_key, base_url=base_url.replace("/api/v1", "/compatible-mode/v1")
+            )
         self.model = model or os.getenv("TXT_MODEL", "qwen-plus")
         self.temperature = temperature
+
+    def complete(self, system: str, user: str) -> str:
+        """【功能】通用单轮补全（map-reduce 等需要自定义 system/user 的场景复用客户端）"""
+        resp = self._client.chat.completions.create(
+            model=self.model,
+            temperature=self.temperature,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    def generate_map_reduce(self, query: str, contexts: Sequence[Chunk],
+                            group_size: int = 3) -> str:
+        """【功能】上下文很多时的 map-reduce 生成入口（Pipeline 按阈值调用）"""
+        from .mapreduce import map_reduce_answer
+
+        with obs.observe(
+            "rag.generate.map_reduce", run_type="llm",
+            inputs={"query": query,
+                    "sources": [c.metadata.get("source", "") for c in contexts[:8]]},
+            metadata={"model": self.model, "contexts": len(contexts), "group_size": group_size},
+            tags=["rag", "llm", "map_reduce"],
+        ) as span:
+            text = map_reduce_answer(query, contexts, self.complete, group_size=group_size)
+            span.update(outputs={"content": text})
+            return text
 
     def __call__(self, query: str, contexts: Sequence[Chunk]) -> str:
         """
