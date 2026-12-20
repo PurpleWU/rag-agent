@@ -59,6 +59,27 @@ def test_ask_outputs_answer_and_sources(corpus, tmp_path, capsys):
     assert "贵州茅台" not in printed  # 元数据过滤生效
 
 
+def test_ask_json_prints_parseable_payload(corpus, tmp_path, capsys):
+    """给 04 MCP / qframe 用的结构化输出：单行 JSON，带出处与置信度。"""
+    out = tmp_path / "index.jsonl"
+    faq = tmp_path / "faq.jsonl"
+    faq.write_text("", encoding="utf-8")
+    run(["--offline", "--dim", "32", "index", "--dir", str(corpus), "--out", str(out)])
+    capsys.readouterr()
+
+    code = run([
+        "--offline", "--dim", "32", "--index", str(out), "--faq", str(faq),
+        "ask", "营收是多少", "--company", "宁德时代", "--json",
+    ])
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert code == 0 and len(lines) == 1
+    data = json.loads(lines[0])
+    assert data["ok"] is True
+    assert data["confidence"] in {"high", "low"}
+    assert data["source"] in {"faq", "cache", "rag"}
+    assert any("宁德时代_2023年报.txt" in (s.get("file") or "") for s in data["sources"])
+
+
 def test_ask_filters_by_year(corpus, tmp_path, capsys):
     out = tmp_path / "index.jsonl"
     faq = tmp_path / "faq.jsonl"

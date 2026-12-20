@@ -232,9 +232,13 @@ def _touch_sim(a: str, b: str, offline: bool, dim: int) -> float:
 def cmd_ask(args: argparse.Namespace) -> int:
     """
     【功能】提问并按 faq / cache / rag 展示路径、耗时、置信度与出处
-    【参数】args: 含 query / company / filter
+    【参数】args: 含 query / company / filter / json
     【返回】0
-    【使用方法】python -m rag_agent ask "茅台营收" --company 贵州茅台
+    【使用方法】
+      python -m rag_agent ask "茅台营收" --company 贵州茅台
+      python -m rag_agent ask "茅台营收" --json     # 供 MCP / qframe 子进程解析
+    【为什么做 --json】上游（04 MCP、qframe /api/research/ask）需要稳定结构，
+      不能靠正则去解析给人看的文本；输出单行 JSON，失败仍走非 0 退出码
     """
     pipeline = build_pipeline(args)
     filt = {}
@@ -244,6 +248,19 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if args.company:
         filt["company"] = args.company
     res = pipeline.ask(args.query, filter=filt or None)
+
+    if getattr(args, "json", False):
+        payload = {
+            "ok": True,
+            "answer": res.answer,
+            "source": res.source,
+            "confidence": res.confidence,
+            "elapsed_ms": round(res.elapsed_ms, 1),
+            "sources": res.sources,
+            "extra": res.extra,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
 
     print(f"【{res.source}】{res.elapsed_ms} ms  confidence={res.confidence}")
     print(res.answer)
@@ -300,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("query")
     pa.add_argument("--company")
     pa.add_argument("--filter", action="append", help="如 --filter year=2024")
+    pa.add_argument("--json", action="store_true", help="输出单行 JSON（供上游程序解析）")
     pa.set_defaults(func=cmd_ask)
 
     ps = sub.add_parser("stats", help="FAQ 命中统计")

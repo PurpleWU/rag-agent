@@ -21,8 +21,9 @@ uv pip install --python .venv/bin/python -e ".[dev,pdf]"
 # 1. 建索引（文件名约定：{公司}_{年份}{文档类型}.pdf/txt）
 .venv/bin/python -m rag_agent index --dir data/pdfs
 
-# 2. 提问
+# 2. 提问（--json 输出单行结构化结果，供 MCP / qframe 子进程解析）
 .venv/bin/python -m rag_agent ask "宁德时代2023年的营业收入和毛利率是多少" --company 宁德时代
+.venv/bin/python -m rag_agent ask "宁德时代2023年的营业收入" --company 宁德时代 --filter year=2023 --json
 
 # 3. FAQ 命中统计
 .venv/bin/python -m rag_agent stats
