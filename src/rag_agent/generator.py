@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 from typing import Sequence
 
+from . import observability as obs
 from .splitter import Chunk
 
 _SYSTEM_PROMPT = (
@@ -113,12 +114,26 @@ class QwenGenerator:
         【使用方法】
           answer = gen("宁德时代2023年营收", contexts)
         """
-        resp = self._client.chat.completions.create(
-            model=self.model,
-            temperature=self.temperature,
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": build_prompt(query, contexts)},
-            ],
-        )
-        return (resp.choices[0].message.content or "").strip()
+        prompt = build_prompt(query, contexts)
+        with obs.observe(
+            "rag.generate", run_type="llm",
+            inputs={"query": query,
+                    "sources": [c.metadata.get("source", "") for c in contexts[:8]],
+                    "prompt": prompt},
+            metadata={"model": self.model, "temperature": self.temperature,
+                      "contexts": len(contexts)},
+            tags=["rag", "llm"],
+        ) as span:
+            resp = self._client.chat.completions.create(
+                model=self.model,
+                temperature=self.temperature,
+                messages=[
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            text = (resp.choices[0].message.content or "").strip()
+            usage = obs.usage_of(getattr(resp, "usage", None))
+            span.update(outputs={"content": text, "usage": usage},
+                        metadata={"usage": usage} if usage else None)
+            return text

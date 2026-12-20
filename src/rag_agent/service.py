@@ -37,6 +37,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from . import observability as obs
 from .cli import load_env
 from .runtime import RagRuntime, build_runtime
 
@@ -92,6 +93,17 @@ def _cache_key(q: str, company: str, year: str, doc_type: str, top_k: int | None
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _trace_payload(payload: dict) -> dict:
+    """【功能】上报 LangSmith 的输出只留关键字段，避免重复/超长内容"""
+    return {
+        "answer": payload.get("answer"),
+        "source": payload.get("source"),
+        "confidence": payload.get("confidence"),
+        "elapsed_ms": payload.get("elapsed_ms"),
+        "sources": (payload.get("sources") or [])[:8],
+    }
+
+
 def create_app(
     runtime_factory: Callable[[], RagRuntime] | None = None,
     env_loader: Callable[[], None] | None = None,
@@ -117,7 +129,10 @@ def create_app(
         app.state.inflight = {}  # key -> Future[(ok, payload_or_error_tuple)]
         app.state.reload_lock = asyncio.Lock()
         logger.info("rag-agent service ready version=%s chunks=%s", rt.version, rt.chunks)
-        yield
+        try:
+            yield
+        finally:
+            obs.flush()
 
     app = FastAPI(title="rag-agent service", version="0.2.0", lifespan=lifespan)
 
@@ -139,12 +154,13 @@ def create_app(
     @app.get("/health")
     async def health():
         rt: RagRuntime = app.state.runtime
-        return {"ok": True, **rt.info()}
+        return {"ok": True, **rt.info(), "tracing": obs.status()}
 
     @app.post("/ask")
     async def ask(
         req: AskRequest,
         x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+        x_trace_user: str | None = Header(default=None, alias="X-Trace-User"),
     ):
         _require_token(x_internal_token)
 
@@ -162,72 +178,85 @@ def create_app(
         if doc_type:
             filt["doc_type"] = doc_type
 
+        rt: RagRuntime = app.state.runtime
         started = time.perf_counter()
         key = _cache_key(q, company, year, doc_type, req.top_k)
         ttl = float(os.environ.get("RAG_CACHE_TTL", "600"))
         max_size = int(os.environ.get("RAG_CACHE_SIZE", "200"))
         now = time.time()
 
-        # ① 服务层同问缓存（比 Pipeline 自带缓存更靠前，能省掉线程/检索开销）
-        cached = app.state.cache.get(key)
-        if cached and cached[0] > now:
-            app.state.cache.move_to_end(key)
-            payload = copy.deepcopy(cached[1])
-            payload["source"] = "cache"
-            payload["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
-            payload["extra"] = {**payload.get("extra", {}), "service_cache": True}
-            return payload
+        with obs.observe(
+            "rag.ask", run_type="chain",
+            inputs={"question": q, "filter": filt, "top_k": req.top_k},
+            metadata={"version": rt.version, "docs": rt.docs, "chunks": rt.chunks},
+            user_id=(x_trace_user or "").strip() or None,
+            tags=["rag", "service"],
+        ) as span:
+            # ① 服务层同问缓存（比 Pipeline 自带缓存更靠前，能省掉线程/检索开销）
+            cached = app.state.cache.get(key)
+            if cached and cached[0] > now:
+                app.state.cache.move_to_end(key)
+                payload = copy.deepcopy(cached[1])
+                payload["source"] = "cache"
+                payload["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+                payload["extra"] = {**payload.get("extra", {}), "service_cache": True}
+                span.update(outputs=_trace_payload(payload),
+                            metadata={"path": "service_cache"})
+                return payload
 
-        timeout = float(os.environ.get("RAG_ASK_TIMEOUT", "75"))
-        loop = asyncio.get_running_loop()
-        inflight = app.state.inflight.get(key)
+            timeout = float(os.environ.get("RAG_ASK_TIMEOUT", "75"))
+            loop = asyncio.get_running_loop()
+            inflight = app.state.inflight.get(key)
 
-        if inflight is not None:
-            # ② 同问合并：不占新信号量，等首请求结果，避免重复烧 LLM
+            if inflight is not None:
+                # ② 同问合并：不占新信号量，等首请求结果，避免重复烧 LLM
+                try:
+                    ok, data = await asyncio.wait_for(asyncio.shield(inflight), timeout=timeout + 2)
+                except asyncio.TimeoutError as exc:
+                    raise ApiError(504, "TIMEOUT", "问答超时，请稍后再试") from exc
+                if ok:
+                    span.update(outputs=_trace_payload(data), metadata={"path": "inflight"})
+                    return copy.deepcopy(data)
+                status, code, message = data
+                raise ApiError(status, code, message)
+
+            # ③ 并发信号量：满了快速失败，避免堆积拖垮服务
             try:
-                ok, data = await asyncio.wait_for(asyncio.shield(inflight), timeout=timeout + 2)
+                await asyncio.wait_for(app.state.sem.acquire(), timeout=0.05)
             except asyncio.TimeoutError as exc:
-                raise ApiError(504, "TIMEOUT", "问答超时，请稍后再试") from exc
-            if ok:
-                return copy.deepcopy(data)
-            status, code, message = data
-            raise ApiError(status, code, message)
+                raise ApiError(429, "BUSY", "问答服务繁忙，请稍后再试") from exc
 
-        # ③ 并发信号量：满了快速失败，避免堆积拖垮服务
-        try:
-            await asyncio.wait_for(app.state.sem.acquire(), timeout=0.05)
-        except asyncio.TimeoutError as exc:
-            raise ApiError(429, "BUSY", "问答服务繁忙，请稍后再试") from exc
-
-        fut: asyncio.Future = loop.create_future()
-        app.state.inflight[key] = fut
-        rt: RagRuntime = app.state.runtime
-        try:
+            fut: asyncio.Future = loop.create_future()
+            app.state.inflight[key] = fut
             try:
-                ans = await asyncio.wait_for(
-                    asyncio.to_thread(rt.ask, q, filt or None, req.top_k),
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError as exc:
-                err = (504, "TIMEOUT", "问答超时，请稍后再试")
-                fut.set_result((False, err))
-                raise ApiError(*err) from exc
-            except Exception as exc:  # noqa: BLE001 生成/embedding 上游异常统一脱敏
-                logger.exception("ask failed: %s", type(exc).__name__)
-                err = (503, "LLM_UNAVAILABLE", "问答生成失败，请稍后再试")
-                fut.set_result((False, err))
-                raise ApiError(*err) from exc
-            payload = _answer_payload(ans)
-            fut.set_result((True, payload))
-            # 写服务缓存；超上限按 LRU 淘汰
-            app.state.cache[key] = (time.time() + ttl, payload)
-            app.state.cache.move_to_end(key)
-            while len(app.state.cache) > max_size:
-                app.state.cache.popitem(last=False)
-            return payload
-        finally:
-            app.state.inflight.pop(key, None)
-            app.state.sem.release()
+                try:
+                    ans = await asyncio.wait_for(
+                        asyncio.to_thread(rt.ask, q, filt or None, req.top_k),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError as exc:
+                    err = (504, "TIMEOUT", "问答超时，请稍后再试")
+                    fut.set_result((False, err))
+                    raise ApiError(*err) from exc
+                except Exception as exc:  # noqa: BLE001 生成/embedding 上游异常统一脱敏
+                    logger.exception("ask failed: %s", type(exc).__name__)
+                    err = (503, "LLM_UNAVAILABLE", "问答生成失败，请稍后再试")
+                    fut.set_result((False, err))
+                    raise ApiError(*err) from exc
+                payload = _answer_payload(ans)
+                fut.set_result((True, payload))
+                # 写服务缓存；超上限按 LRU 淘汰
+                app.state.cache[key] = (time.time() + ttl, payload)
+                app.state.cache.move_to_end(key)
+                while len(app.state.cache) > max_size:
+                    app.state.cache.popitem(last=False)
+                span.update(outputs=_trace_payload(payload),
+                            metadata={"path": payload.get("source") or "rag",
+                                      "confidence": payload.get("confidence")})
+                return payload
+            finally:
+                app.state.inflight.pop(key, None)
+                app.state.sem.release()
 
     @app.get("/stats")
     async def stats(x_internal_token: str | None = Header(default=None, alias="X-Internal-Token")):

@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
+from . import observability as obs
 from .faq import FAQChecker, normalize
 from .splitter import Chunk
 from .vectordb import VectorStore
@@ -124,57 +125,82 @@ class Pipeline:
           检索必须带 filter：在算相似度之前缩小候选集
         """
         started = time.perf_counter()
+        with obs.observe(
+            "rag.pipeline", run_type="chain",
+            inputs={"query": query, "filter": filter, "top_k": top_k},
+            metadata={"default_top_k": self.top_k},
+            tags=["rag"],
+        ) as span:
+            # ① 预设答案直出
+            faq_hit = self.faq.check(query, entities=entities)
+            if faq_hit:
+                self._stats["faq"] += 1
+                ans = Answer(
+                    answer=faq_hit["answer"],
+                    sources=list(faq_hit["sources"]),
+                    contexts=[],
+                    source="faq",
+                    elapsed_ms=_ms(started),
+                    extra={"match_type": faq_hit["match_type"]},
+                )
+                span.update(outputs={"answer": ans.answer, "source": "faq",
+                                     "sources": ans.sources},
+                            metadata={"path": "faq", "match_type": faq_hit["match_type"]})
+                return ans
 
-        # ① 预设答案直出
-        faq_hit = self.faq.check(query, entities=entities)
-        if faq_hit:
-            self._stats["faq"] += 1
-            return Answer(
-                answer=faq_hit["answer"],
-                sources=list(faq_hit["sources"]),
-                contexts=[],
-                source="faq",
+            # ② 缓存（key 里含 filter/top_k，同问题不同过滤或条数是不同查询）
+            key = _cache_key(query, filter, top_k)
+            cached = self._cache.get(key)
+            if cached and time.time() - cached[0] < self.cache_ttl:
+                self._stats["cache"] += 1
+                prev = cached[1]
+                ans = Answer(
+                    answer=prev.answer,
+                    sources=prev.sources,
+                    contexts=prev.contexts,
+                    source="cache",
+                    confidence=prev.confidence,
+                    elapsed_ms=_ms(started),
+                )
+                span.update(outputs={"answer": ans.answer, "source": "cache",
+                                     "sources": ans.sources},
+                            metadata={"path": "cache", "confidence": ans.confidence})
+                return ans
+
+            # ③ 过滤检索 + ④ 生成
+            k = top_k if top_k is not None else self.top_k
+            with obs.observe(
+                "rag.retrieve", run_type="retriever",
+                inputs={"query": query, "top_k": k, "filter": filter},
+                tags=["rag"],
+            ) as rspan:
+                results = self.store.search(query, top_k=k, filter=filter)
+                contexts = [c for c, _ in results]
+                sources = _dedupe_sources([_source_of(c) for c in contexts])
+                rspan.update(outputs={"chunks": len(contexts),
+                                      "sources": [s.get("file") for s in sources[:8]]},
+                             metadata={"chunks": len(contexts)})
+            answer = self._generate(query, contexts)
+
+            confidence = "high" if contexts else "low"  # 没检索到就必须降级标注
+            if not contexts:
+                answer = answer or "资料不足，未在知识库中找到依据。"
+
+            result = Answer(
+                answer=answer,
+                sources=sources,
+                contexts=contexts,
+                source="rag",
+                confidence=confidence,
                 elapsed_ms=_ms(started),
-                extra={"match_type": faq_hit["match_type"]},
             )
-
-        # ② 缓存（key 里含 filter/top_k，同问题不同过滤或条数是不同查询）
-        key = _cache_key(query, filter, top_k)
-        cached = self._cache.get(key)
-        if cached and time.time() - cached[0] < self.cache_ttl:
-            self._stats["cache"] += 1
-            prev = cached[1]
-            return Answer(
-                answer=prev.answer,
-                sources=prev.sources,
-                contexts=prev.contexts,
-                source="cache",
-                confidence=prev.confidence,
-                elapsed_ms=_ms(started),
-            )
-
-        # ③ 过滤检索 + ④ 生成
-        k = top_k if top_k is not None else self.top_k
-        results = self.store.search(query, top_k=k, filter=filter)
-        contexts = [c for c, _ in results]
-        sources = _dedupe_sources([_source_of(c) for c in contexts])
-        answer = self._generate(query, contexts)
-
-        confidence = "high" if contexts else "low"  # 没检索到就必须降级标注
-        if not contexts:
-            answer = answer or "资料不足，未在知识库中找到依据。"
-
-        result = Answer(
-            answer=answer,
-            sources=sources,
-            contexts=contexts,
-            source="rag",
-            confidence=confidence,
-            elapsed_ms=_ms(started),
-        )
-        self._cache[key] = (time.time(), result)
-        self._stats["rag"] += 1
-        return result
+            self._cache[key] = (time.time(), result)
+            self._stats["rag"] += 1
+            span.update(outputs={"answer": answer, "source": "rag",
+                                 "confidence": confidence, "sources": sources},
+                        metadata={"path": "rag", "confidence": confidence,
+                                  "chunks": len(contexts)})
+            return result
 
     def stats(self) -> dict:
         """

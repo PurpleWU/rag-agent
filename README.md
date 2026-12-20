@@ -97,6 +97,19 @@ QF_RAG_TOKEN=your-token uvicorn rag_agent.service:app --host 127.0.0.1 --port 87
 
 qframe 侧配置 `QF_RAG_URL=http://127.0.0.1:8770`、`QF_RAG_TOKEN=...` 后，`/api/research/ask` 自动走 HTTP；未配置或 `QF_RAG_OFFLINE=1` 时回退子进程，便于本地开发。
 
+### LangSmith 观测（可选）
+
+不配置 Key 时零依赖、零网络；配置后 `/ask` 会生成一条 trace：`rag.ask` → `rag.pipeline`（faq/cache/service_cache/rag）→ `rag.retrieve` → `rag.generate`（模型与 tokens）。
+
+```bash
+pip install 'langsmith>=0.3'          # 或 pip install -e '.[observability]'
+export LANGSMITH_API_KEY=lsv2_...
+export LANGSMITH_PROJECT=qframe-agent  # 与 qframe 共用项目
+export LANGSMITH_CAPTURE_TEXT=0        # 可选：只报元数据，不报问题/回答正文
+```
+
+`GET /health` 返回的 `tracing` 字段会显示是否启用（不含 Key）。
+
 ## 已知不足
 
 - 切分器按字符滑窗，未接 PDF 版面结构；表格还没序列化（spec Phase 5 待做）。

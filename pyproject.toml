@@ -15,6 +15,8 @@ dependencies = [
 
 [project.optional-dependencies]
 pdf = ["pypdf>=5.0"]
+# 可选：LangSmith 观测（不配置 LANGSMITH_API_KEY 时零依赖、零网络）
+observability = ["langsmith>=0.3"]
 dev = ["pytest-cov>=5.0", "httpx>=0.27"]
 
 [build-system]

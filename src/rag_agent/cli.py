@@ -23,6 +23,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import observability as obs
 from .embedder import DashScopeEmbedder
 from .faq import FAQChecker
 from .generator import QwenGenerator
@@ -324,7 +325,10 @@ def main(argv: list[str] | None = None) -> int:
     ps.set_defaults(func=cmd_stats)
 
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    finally:
+        obs.flush()
 
 
 if __name__ == "__main__":
