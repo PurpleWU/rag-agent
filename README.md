@@ -1,6 +1,13 @@
 # 投研 RAG 知识库问答
 
-一句话：把年报/研报 PDF 变成可问答的知识库，**高频问题走预设答案直出、其余走带元数据过滤的检索**，每个答案都带出处。
+一句话：把 qframe 已抓到的真实财务数据/研究摘要变成可问答的知识库，**高频问题走预设答案直出、其余走带元数据过滤的检索**，每个答案都带出处。
+
+> 语料不是演示/假年报：`data/pdfs/` 由 `quant-framework` 的
+> `scripts/export_research_docs.py` 从 qframe 财务缓存 `_fin_*.json` 与每日快照
+> `symbol_judgement` / `symbol_risk` 导出（每家公司按报告期生成财务数据摘要与工作台摘要）。
+> 重新灌数：先在 quant-framework 执行
+> `.venv/bin/python scripts/export_research_docs.py --out <rag-agent>/data/pdfs --replace`，
+> 再回来执行下面的建索引命令。
 
 ## 技术要点
 
@@ -18,7 +25,10 @@
 uv venv --python /usr/local/bin/python3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,pdf]"
 
-# 1. 建索引（文件名约定：{公司}_{年份}{文档类型}.pdf/txt）
+# 0. 灌入真实语料（在 quant-framework 仓库执行；清掉旧语料并由 qframe 数据重建）
+#    .venv/bin/python scripts/export_research_docs.py --out ~/Projects/rag-agent/data/pdfs --replace
+
+# 1. 建索引（文件名约定：{公司}_{年份}{文档类型}.txt）
 .venv/bin/python -m rag_agent index --dir data/pdfs
 
 # 2. 提问（--json 输出单行结构化结果，供 MCP / qframe 子进程解析）

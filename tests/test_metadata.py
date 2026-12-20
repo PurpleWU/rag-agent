@@ -35,6 +35,7 @@ class FakeLLM:
         ("宁德时代_2023研报.pdf", {"company": "宁德时代", "year": "2023", "doc_type": "research_report"}),
         ("五粮液2022季报.pdf", {"company": "五粮液", "year": "2022", "doc_type": "quarterly_report"}),
         ("某券商_2024中报.pdf", {"company": "某券商", "year": "2024", "doc_type": "interim_report"}),
+        ("三花智控_2026工作台摘要.txt", {"company": "三花智控", "year": "2026", "doc_type": "workspace_summary"}),
         ("行业新闻_2025.txt", {"company": "行业新闻", "year": "2025", "doc_type": "news"}),
     ],
 )

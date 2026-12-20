@@ -30,6 +30,7 @@ DOC_TYPE_KEYWORDS: dict[str, str] = {
     "半年报": "interim_report",
     "季报": "quarterly_report",
     "研报": "research_report",
+    "工作台摘要": "workspace_summary",
     "新闻": "news",
 }
 
