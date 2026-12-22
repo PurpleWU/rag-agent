@@ -70,6 +70,28 @@ def _source_of(chunk: Chunk) -> dict:
     return ref
 
 
+def contexts_payload(contexts: Sequence[Chunk]) -> list[dict]:
+    """
+    【功能】把 contexts 序列化成可展示的引用段落，编号与 answer 里的 [n] 对齐
+    【参数】contexts: 本次喂给 LLM 的 chunk（按相关度降序）
+    【返回】list[dict]，每项 {"n","file","section","text"}
+    【为什么这样写】answer 里的 [n] 是 build_prompt 用 enumerate(contexts, 1)
+      生成的，所以 [n] 严格对应 contexts[n-1]。sources 是去重后的元数据，
+      不含原文 text，无法支撑"点击跳转原文段落并高亮"；contexts 才带 text。
+      这里把 text 一起序列化，前端拿到就能定位原文，不必再回索引查一次。
+    """
+    out: list[dict] = []
+    for i, c in enumerate(contexts, 1):
+        meta = c.metadata
+        out.append({
+            "n": i,
+            "file": meta.get("source", ""),
+            "section": meta.get("section", ""),
+            "text": c.text,
+        })
+    return out
+
+
 class Pipeline:
     """
     【功能】问答流水线编排器

@@ -7,7 +7,7 @@ import pytest
 
 from rag_agent.embedder import HashEmbedder
 from rag_agent.faq import FAQChecker
-from rag_agent.pipeline import Pipeline
+from rag_agent.pipeline import Pipeline, contexts_payload
 from rag_agent.splitter import Chunk
 from rag_agent.vectordb import VectorStore
 
@@ -99,3 +99,20 @@ def test_stats_track_sources(pipe):
     assert stats["faq"] == 1
     assert stats["rag"] == 1
     assert stats["cache"] == 1
+
+
+def test_contexts_payload_aligns_with_citation_index():
+    """[n] 引用定位：contexts 编号从 1 起、与 answer 的 [n] 对齐，且带原文 text。"""
+    chunks = [
+        Chunk(text="贵州茅台2024年营业收入1741亿元", start=0,
+              metadata={"source": "贵州茅台_2024年报.pdf", "section": "财务摘要"}),
+        Chunk(text="宁德时代2023年营收4009亿元", start=0,
+              metadata={"source": "宁德时代_2023年报.pdf"}),
+    ]
+    out = contexts_payload(chunks)
+    assert len(out) == 2
+    assert [c["n"] for c in out] == [1, 2]
+    assert out[0]["file"] == "贵州茅台_2024年报.pdf"
+    assert out[0]["section"] == "财务摘要"
+    assert "1741亿元" in out[0]["text"]
+    assert out[1]["section"] == ""

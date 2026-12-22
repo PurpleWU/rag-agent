@@ -78,6 +78,12 @@ def test_ask_json_prints_parseable_payload(corpus, tmp_path, capsys):
     assert data["confidence"] in {"high", "low"}
     assert data["source"] in {"faq", "cache", "rag"}
     assert any("宁德时代_2023年报.txt" in (s.get("file") or "") for s in data["sources"])
+    # P1.8 引用定位：contexts 带原文 text，编号从 1 起且与 answer 的 [n] 对齐
+    ctxs = data["contexts"]
+    assert isinstance(ctxs, list) and ctxs
+    assert all(c["n"] == i + 1 for i, c in enumerate(ctxs))
+    assert all(c["text"].strip() for c in ctxs)
+    assert any("宁德时代_2023年报.txt" in (c.get("file") or "") for c in ctxs)
 
 
 def test_ask_filters_by_year(corpus, tmp_path, capsys):

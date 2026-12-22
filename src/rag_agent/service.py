@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field
 
 from . import observability as obs
 from .cli import load_env
+from .pipeline import contexts_payload
 from .runtime import RagRuntime, build_runtime
 
 logger = logging.getLogger("rag_agent.service")
@@ -88,6 +89,7 @@ def _answer_payload(ans) -> dict:
         "confidence": ans.confidence,
         "elapsed_ms": round(float(ans.elapsed_ms), 1),
         "sources": ans.sources,
+        "contexts": contexts_payload(ans.contexts),
         "extra": dict(ans.extra or {}),
     }
 

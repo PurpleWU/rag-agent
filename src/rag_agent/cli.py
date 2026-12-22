@@ -28,7 +28,7 @@ from .embedder import DashScopeEmbedder
 from .faq import FAQChecker
 from .generator import QwenGenerator
 from .metadata import extract_metadata
-from .pipeline import Pipeline
+from .pipeline import Pipeline, contexts_payload
 from .splitter import Chunk, split_text
 from .vectordb import VectorStore
 
@@ -258,6 +258,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             "confidence": res.confidence,
             "elapsed_ms": round(res.elapsed_ms, 1),
             "sources": res.sources,
+            "contexts": contexts_payload(res.contexts),
             "extra": res.extra,
         }
         print(json.dumps(payload, ensure_ascii=False))
